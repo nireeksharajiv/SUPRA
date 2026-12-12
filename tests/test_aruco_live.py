@@ -505,21 +505,61 @@ class PoseStatsTests(unittest.TestCase):
 class PoseOverlayTests(unittest.TestCase):
 
     def test_banner_and_lines(self):
+        """No top banner (removed on request); per-ID pose lines and the size warning stay."""
         s = AL.LiveStats(clock=FakeClock())
         s.update(1, fake_result([2]))
         s.record_poses([fake_pose(2, 0.5)], 0.3)
+        self.assertFalse(hasattr(AL, "pose_banner"))
+        pose_line = "X +0.000 Y +0.000 Z +0.500 m, d 0.500 m, reproj 0.20 px, ok"
+        for status in ("FAIL", "PASS"):
+            cam = estimator(status).camera
+            lines = AL.overlay_lines(s, StreamState.CONNECTED, 30.0, 0.0, 100.0, camera=cam)
+            text = " | ".join(t for t, _ in lines)
+            self.assertNotIn("POSE PROVISIONAL", text, status)               # provisional banner gone
+            self.assertNotIn("POSE:", text, status)                          # accepted-calibration banner gone
+            self.assertNotIn("not drone position", text, status)
+            self.assertNotIn("NO POSE", text, status)                        # frame size was fine
+            self.assertIn("received 30.0 FPS", text, status)                 # stream line unchanged
+            self.assertIn("Markers now: 2", text, status)
+            self.assertIn("id 2: 100.0% of frames", text, status)
+            self.assertIn(pose_line, text, status)                           # X/Y/Z, distance, reproj, status
+            # Same lines as without pose, plus exactly one pose line per ID
+            no_pose = AL.overlay_lines(s, StreamState.CONNECTED, 30.0, 0.0, 100.0)
+            self.assertEqual(len(lines), len(no_pose) + 1, status)
         prov = estimator("FAIL").camera
-        text = " | ".join(t for t, _ in AL.overlay_lines(s, StreamState.CONNECTED, 30.0, 0.0, 100.0, camera=prov))
-        self.assertIn("POSE PROVISIONAL (calibration FAIL)", text)
-        self.assertIn("not drone position", text)
-        self.assertIn("X +0.000 Y +0.000 Z +0.500 m, d 0.500 m", text)
-        ok = estimator("PASS").camera
-        text = " | ".join(t for t, _ in AL.overlay_lines(s, StreamState.CONNECTED, 30.0, 0.0, 100.0, camera=ok))
-        self.assertNotIn("PROVISIONAL", text)
-        self.assertIn("not drone position", text)
         s.record_pose_size_mismatch("image is 640x480 but the intrinsics are for 1280x720")
-        text = " | ".join(t for t, _ in AL.overlay_lines(s, StreamState.CONNECTED, 30.0, 0.0, 100.0, camera=prov))
+        lines = AL.overlay_lines(s, StreamState.CONNECTED, 30.0, 0.0, 100.0, camera=prov)
+        text = " | ".join(t for t, _ in lines)
         self.assertIn("NO POSE: image is 640x480", text)
+        self.assertEqual(lines[1], ("NO POSE: image is 640x480 but the intrinsics are for 1280x720",
+                                    (0, 0, 255)))                            # red, right under the stream line
+        self.assertNotIn("not drone position", text)
+
+    def test_marker_labels_keep_provisional(self):
+        """The labels beside each marker are unchanged: PROVISIONAL only for a non-PASS calibration."""
+        class Rec:
+            def __init__(self):
+                self.texts = []
+
+            def __getattr__(self, name):
+                return getattr(cv2, name)
+
+            def putText(self, img, text, *a, **k):
+                self.texts.append(text)
+                return cv2.putText(img, text, *a, **k)
+
+        pose = fake_pose(2, 0.5)
+        pose = AP.MarkerPose(2, AP.OK, SIDE, np.array([[600, 300], [680, 300], [680, 380], [600, 380]], float),
+                             False, rvec=pose.rvec, tvec_m=pose.tvec_m, rotation_matrix=pose.rotation_matrix,
+                             reprojection_rms_px=0.2, reprojection_max_px=0.3)
+        for status, provisional in (("FAIL", True), ("PASS", False)):
+            rec = Rec()
+            AL.draw_poses(np.zeros((PH, PW, 3), np.uint8), [pose], estimator(status).camera, rec)
+            texts = set(rec.texts)
+            self.assertIn("id 2  ok", texts)
+            self.assertIn("X +0.000 Y +0.000 Z +0.500 m", texts)
+            self.assertIn("d 0.500 m  reproj 0.20 px", texts)
+            self.assertEqual("PROVISIONAL" in texts, provisional, status)
 
     def test_axes_drawn_only_for_valid_poses(self):
         det = ArucoMarkerDetector().detect(POSE_FRAME)

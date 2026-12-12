@@ -268,14 +268,6 @@ def estimate_frame_poses(estimator, result):
 # Preview
 # --------------------------------------------------------------------------
 
-def pose_banner(camera):
-    """Fixed banner text for the preview when pose is on."""
-    if camera.accepted:
-        return ("POSE: camera-relative marker position, not drone position", (255, 255, 255))
-    return (f"POSE PROVISIONAL (calibration {camera.quality_status}): "
-            f"camera-relative marker position, not drone position", (0, 200, 255))
-
-
 def fmt_pose(pose):
     """One line describing a MarkerPose (camera frame, metres)."""
     if pose.tvec_m is None:
@@ -291,10 +283,8 @@ def overlay_lines(stats, reader_state, received_fps, frame_age_s, now_mono, came
     lines = [(f"Stream: {reader_state}   received {received_fps:4.1f} FPS   "
               f"processing {stats.processing_fps():4.1f} FPS",
               (255, 255, 255) if connected else (0, 0, 255))]
-    if camera is not None:
-        lines.append(pose_banner(camera))
-        if not stats.current_frame_size_ok:
-            lines.append((f"NO POSE: {stats.last_size_mismatch}", (0, 0, 255)))
+    if camera is not None and not stats.current_frame_size_ok:
+        lines.append((f"NO POSE: {stats.last_size_mismatch}", (0, 0, 255)))
     if not connected and frame_age_s is not None:
         lines.append((f"No new frames - last frame is {frame_age_s:.1f} s old", (0, 0, 255)))
     mean_ms = stats.detect_ms_total / stats.processed if stats.processed else 0.0
