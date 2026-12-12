@@ -1,5 +1,5 @@
 r"""
-SUPRA - live ArUco marker DETECTION preview (no pose, no calibration).
+SUPRA - live ArUco marker detection preview, with optional camera-relative POSE.
 
 Reads the IP Webcam stream with the existing StreamReader (newest frame only,
 so nothing queues up), detects ArUco markers on each full-resolution frame
@@ -12,16 +12,30 @@ with src/markers/aruco_detector.py, and shows:
     per-ID stats    % of processed frames in which each ID was found,
                     mean side length in pixels, time since last seen
 
-No camera intrinsics are used: corners are raw image pixels of the
-(distorted) image. Nothing is written to disk.
+Without --calibration no camera intrinsics are used: corners are raw image
+pixels of the (distorted) image.
 
-Keys: Q or Esc = quit.
+With --calibration (optional), each detected marker's pose is estimated with
+src/markers/aruco_pose.py and shown next to the marker: X/Y/Z of the marker
+centre in the CAMERA frame (metres; +X right, +Y down, +Z forward), straight-
+line distance, reprojection error and status, plus the marker's axes (X red,
+Y green, Z blue = out of the printed face) for valid poses.
+  * This is the marker's position RELATIVE TO THE CAMERA, not the drone's
+    position. No GPS, IMU or flight controller is involved.
+  * A calibration whose quality_status is not PASS is refused unless
+    --allow-provisional is given; poses are then labelled PROVISIONAL.
+  * Frames whose size differs from the calibration's get no pose (counted
+    and shown in red); detection continues.
+  * Accuracy has not been validated against measured distances.
+
+Nothing is written to disk. Keys: Q or Esc = quit.
 
 Usage (from the project folder):
     python tools\aruco_live.py
     python tools\aruco_live.py --url http://<phone-ip>:8080/video
     python tools\aruco_live.py --ids 0,1,2,3,4 --preview-width 960
     python tools\aruco_live.py --no-display --seconds 60      # statistics only
+    python tools\aruco_live.py --calibration data\calibration\results\<run>\camera_intrinsics.json --allow-provisional
 """
 
 import argparse
@@ -38,9 +52,12 @@ if REPO_ROOT not in sys.path:
 from src.video.stream_reader import StreamReader, StreamState, decode_jpeg   # noqa: E402
 from src.markers.aruco_detector import (ArucoMarkerDetector, DEFAULT_DICTIONARY,  # noqa: E402
                                         draw_detections)
+from src.markers.aruco_pose import (ArucoPoseEstimator, CalibrationError,  # noqa: E402
+                                    CameraModel, DEFAULT_MARKER_SIZE_M,
+                                    ImageSizeMismatchError, ProvisionalCalibrationError)
 from tools.capture_calibration import DEFAULT_CONFIG, load_config           # noqa: E402
 
-TOOL_VERSION = "tools/aruco_live.py v1"
+TOOL_VERSION = "tools/aruco_live.py v2"
 WINDOW = "SUPRA ArUco detection  (Q/Esc = quit)"
 FPS_WINDOW_S = 2.0          # FPS figures are averaged over the last 2 s
 
@@ -52,13 +69,30 @@ log = logging.getLogger("supra.tools.aruco_live")
 # --------------------------------------------------------------------------
 
 class IdStats:
-    __slots__ = ("frames_seen", "side_sum_px", "last_seen_mono", "detections")
+    __slots__ = ("frames_seen", "side_sum_px", "last_seen_mono", "detections",
+                 "poses_valid", "poses_invalid", "dist_sum", "dist_sq_sum", "last_pose")
 
     def __init__(self):
         self.frames_seen = 0        # processed frames in which this ID appeared
         self.detections = 0         # markers with this ID (counts duplicates)
         self.side_sum_px = 0.0
         self.last_seen_mono = None
+        self.poses_valid = 0        # valid pose estimates for this ID
+        self.poses_invalid = 0
+        self.dist_sum = 0.0         # sums over valid poses, for mean and spread of distance
+        self.dist_sq_sum = 0.0
+        self.last_pose = None       # latest MarkerPose for this ID
+
+    @property
+    def mean_distance_m(self):
+        return self.dist_sum / self.poses_valid if self.poses_valid else None
+
+    @property
+    def distance_sd_m(self):
+        if self.poses_valid < 2:
+            return None
+        var = (self.dist_sq_sum - self.dist_sum ** 2 / self.poses_valid) / (self.poses_valid - 1)
+        return max(var, 0.0) ** 0.5
 
     @property
     def mean_side_px(self):
@@ -85,6 +119,14 @@ class LiveStats:
         self.per_id = {}
         self._times = collections.deque()      # processing timestamps in the window
         self.current_ids = []
+        # Pose (only used when a pose estimator is given)
+        self.pose_frames = 0                   # frames with a pose attempt
+        self.pose_ms_total = 0.0
+        self.pose_status_counts = collections.Counter()
+        self.pose_size_mismatches = 0          # frames refused: image size != calibration
+        self.last_size_mismatch = ""
+        self.current_poses = []
+        self.current_frame_size_ok = True
 
     def record_decode_failure(self, seq):
         self._account_seq(seq)
@@ -113,6 +155,30 @@ class LiveStats:
             s = self.per_id[m.marker_id]
             s.detections += 1
             s.side_sum_px += m.mean_side_px
+
+    def record_poses(self, poses, elapsed_ms):
+        """Record the MarkerPose list estimated for the frame just passed to update()."""
+        self.pose_frames += 1
+        self.pose_ms_total += elapsed_ms
+        self.current_poses = list(poses)
+        self.current_frame_size_ok = True
+        for pose in poses:
+            self.pose_status_counts[pose.status] += 1
+            s = self.per_id.setdefault(pose.marker_id, IdStats())
+            s.last_pose = pose
+            if pose.valid:
+                s.poses_valid += 1
+                s.dist_sum += pose.distance_m
+                s.dist_sq_sum += pose.distance_m ** 2
+            else:
+                s.poses_invalid += 1
+
+    def record_pose_size_mismatch(self, message):
+        """The frame's size differs from the calibration's: no pose for it."""
+        self.pose_size_mismatches += 1
+        self.last_size_mismatch = str(message)
+        self.current_poses = []
+        self.current_frame_size_ok = False
 
     def _account_seq(self, seq):
         # Frames that arrived before the first processed one, or between two
@@ -165,6 +231,18 @@ class LiveStats:
                          "mean_side_px": round(s.mean_side_px, 1) if s.mean_side_px else None}
                 for i, s in sorted(self.per_id.items())
             },
+            "pose": None if not (self.pose_frames or self.pose_size_mismatches) else {
+                "frames_with_pose_attempt": self.pose_frames,
+                "pose_ms_mean": round(self.pose_ms_total / self.pose_frames, 3) if self.pose_frames else None,
+                "status_counts": dict(self.pose_status_counts),
+                "frames_refused_size_mismatch": self.pose_size_mismatches,
+                "per_id": {
+                    str(i): {"valid": s.poses_valid, "invalid": s.poses_invalid,
+                             "mean_distance_m": round(s.mean_distance_m, 4) if s.mean_distance_m else None,
+                             "distance_sd_m": round(s.distance_sd_m, 4) if s.distance_sd_m is not None else None}
+                    for i, s in sorted(self.per_id.items()) if s.poses_valid or s.poses_invalid
+                },
+            },
         }
 
 
@@ -177,16 +255,46 @@ def process_packet(packet, detector):
     return image, detector.detect(image)
 
 
+def estimate_frame_poses(estimator, result):
+    """Pose for every detected marker in one DetectionResult.
+    Returns (list of MarkerPose, elapsed ms). Raises ImageSizeMismatchError
+    when the frame size differs from the calibration's."""
+    t0 = time.perf_counter()
+    poses = estimator.estimate(result)
+    return poses, (time.perf_counter() - t0) * 1000.0
+
+
 # --------------------------------------------------------------------------
 # Preview
 # --------------------------------------------------------------------------
 
-def overlay_lines(stats, reader_state, received_fps, frame_age_s, now_mono):
-    """Text lines + colours (BGR) for the preview."""
+def pose_banner(camera):
+    """Fixed banner text for the preview when pose is on."""
+    if camera.accepted:
+        return ("POSE: camera-relative marker position, not drone position", (255, 255, 255))
+    return (f"POSE PROVISIONAL (calibration {camera.quality_status}): "
+            f"camera-relative marker position, not drone position", (0, 200, 255))
+
+
+def fmt_pose(pose):
+    """One line describing a MarkerPose (camera frame, metres)."""
+    if pose.tvec_m is None:
+        return f"pose {pose.status}"
+    x, y, z = pose.tvec_m
+    return (f"X {x:+.3f} Y {y:+.3f} Z {z:+.3f} m, d {pose.distance_m:.3f} m, "
+            f"reproj {pose.reprojection_rms_px:.2f} px, {pose.status}")
+
+
+def overlay_lines(stats, reader_state, received_fps, frame_age_s, now_mono, camera=None):
+    """Text lines + colours (BGR) for the preview. `camera` = CameraModel when pose is on."""
     connected = reader_state == StreamState.CONNECTED
     lines = [(f"Stream: {reader_state}   received {received_fps:4.1f} FPS   "
               f"processing {stats.processing_fps():4.1f} FPS",
               (255, 255, 255) if connected else (0, 0, 255))]
+    if camera is not None:
+        lines.append(pose_banner(camera))
+        if not stats.current_frame_size_ok:
+            lines.append((f"NO POSE: {stats.last_size_mismatch}", (0, 0, 255)))
     if not connected and frame_age_s is not None:
         lines.append((f"No new frames - last frame is {frame_age_s:.1f} s old", (0, 0, 255)))
     mean_ms = stats.detect_ms_total / stats.processed if stats.processed else 0.0
@@ -202,7 +310,44 @@ def overlay_lines(stats, reader_state, received_fps, frame_age_s, now_mono):
         lines.append((f"id {marker_id}: {stats.detection_rate(marker_id) * 100:5.1f}% of frames, "
                       f"side {s.mean_side_px:.0f} px, last seen {ago:.1f} s ago",
                       (0, 255, 0) if marker_id in stats.current_ids else (200, 200, 200)))
+        if camera is not None and s.last_pose is not None:
+            current = any(p.marker_id == marker_id for p in stats.current_poses)
+            colour = ((0, 255, 0) if s.last_pose.valid else (0, 0, 255)) if current else (200, 200, 200)
+            lines.append((f"   {fmt_pose(s.last_pose)}", colour))
     return lines
+
+
+def draw_poses(image, poses, camera, cv2, axis_length_m=None):
+    """Draw axes (valid poses only) and a pose label beside each marker, in place,
+    on the FULL-resolution image (the intrinsics are for that size).
+    Axes use the pose module's convention: rvec/tvec map the marker frame
+    (X right, Y up, Z out of the face) into the camera frame, which is what
+    cv2.drawFrameAxes expects. X red, Y green, Z blue."""
+    for pose in poses:
+        c = pose.corners_px
+        if pose.valid:
+            length = axis_length_m if axis_length_m else pose.marker_size_m / 2.0
+            cv2.drawFrameAxes(image, camera.camera_matrix, camera.dist_coeffs,
+                              pose.rvec, pose.tvec_m, length, 2)
+        if c is None or len(c) != 4:
+            continue
+        x = int(round(float(c[:, 0].max()))) + 8
+        y = int(round(float(c[:, 1].min())))
+        colour = (0, 255, 0) if pose.valid else (0, 0, 255)
+        if pose.tvec_m is not None:
+            tx, ty, tz = pose.tvec_m
+            texts = [f"id {pose.marker_id}  {pose.status}",
+                     f"X {tx:+.3f} Y {ty:+.3f} Z {tz:+.3f} m",
+                     f"d {pose.distance_m:.3f} m  reproj {pose.reprojection_rms_px:.2f} px"]
+        else:
+            texts = [f"id {pose.marker_id}  {pose.status}"]
+        if not camera.accepted:
+            texts.append("PROVISIONAL")
+        for k, t in enumerate(texts):
+            yy = max(16, y + 18 + 22 * k)
+            cv2.putText(image, t, (x, yy), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 4, cv2.LINE_AA)
+            cv2.putText(image, t, (x, yy), cv2.FONT_HERSHEY_SIMPLEX, 0.6, colour, 2, cv2.LINE_AA)
+    return image
 
 
 def draw_overlay(canvas, lines, cv2):
@@ -222,10 +367,12 @@ def draw_overlay(canvas, lines, cv2):
 
 
 def run_live(reader, detector, stats, cv2=None, preview_width=960, seconds=0.0,
-             display=True):
+             display=True, pose_estimator=None):
     """Main loop. Stops on Q/Esc, window close, or after `seconds` (> 0).
     Only the newest frame is fetched (get_latest), so the loop never falls
-    behind: frames that arrive while it is busy are counted as skipped."""
+    behind: frames that arrive while it is busy are counted as skipped.
+    With pose_estimator (ArucoPoseEstimator), each processed frame's markers
+    also get a camera-relative pose; detection is unchanged."""
     import numpy as np
     if display:
         cv2.namedWindow(WINDOW, cv2.WINDOW_AUTOSIZE)
@@ -241,8 +388,19 @@ def run_live(reader, detector, stats, cv2=None, preview_width=960, seconds=0.0,
                 stats.record_decode_failure(packet.seq)
             else:
                 stats.update(packet.seq, result)
+                poses = []
+                if pose_estimator is not None:
+                    try:
+                        poses, pose_ms = estimate_frame_poses(pose_estimator, result)
+                        stats.record_poses(poses, pose_ms)
+                    except ImageSizeMismatchError as exc:
+                        if stats.pose_size_mismatches == 0:
+                            log.warning("No pose: %s", exc)
+                        stats.record_pose_size_mismatch(exc)
                 if display:
                     drawn = draw_detections(image, result)
+                    if poses:
+                        draw_poses(drawn, poses, pose_estimator.camera, cv2)
                     h, w = drawn.shape[:2]
                     if preview_width and w > preview_width:
                         drawn = cv2.resize(drawn, (preview_width, int(round(h * preview_width / w))),
@@ -254,7 +412,8 @@ def run_live(reader, detector, stats, cv2=None, preview_width=960, seconds=0.0,
                       else np.zeros((540, preview_width or 960, 3), np.uint8))
             age = (time.time() - last_packet.arrival_time) if last_packet else None
             lines = overlay_lines(stats, reader.state,
-                                  stats.received_fps(reader.arrival_history()), age, now)
+                                  stats.received_fps(reader.arrival_history()), age, now,
+                                  camera=pose_estimator.camera if pose_estimator is not None else None)
             if last_packet is None:
                 lines.append(("Waiting for the stream...", (0, 255, 255)))
             cv2.imshow(WINDOW, draw_overlay(canvas, lines, cv2))
@@ -290,8 +449,8 @@ def parse_ids(text):
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description="Live ArUco marker detection preview "
-                                            "(detection only: no pose, no calibration).")
+    p = argparse.ArgumentParser(description="Live ArUco marker detection preview, with optional "
+                                            "camera-relative pose (--calibration).")
     p.add_argument("--config", default=DEFAULT_CONFIG,
                    help="stream config JSON (default config/stream_config.json)")
     p.add_argument("--url", help="stream URL; overrides stream_url in the config")
@@ -306,6 +465,13 @@ def main(argv=None):
                    help="stop after this many seconds (default 0 = until Q/Esc)")
     p.add_argument("--no-display", action="store_true",
                    help="no window; print statistics at the end (use with --seconds)")
+    p.add_argument("--calibration", metavar="JSON",
+                   help="camera_intrinsics.json; turns on camera-relative pose estimation")
+    p.add_argument("--allow-provisional", action="store_true",
+                   help="accept a calibration whose quality_status is not PASS "
+                        "(poses are then labelled PROVISIONAL)")
+    p.add_argument("--marker-size", type=float, default=DEFAULT_MARKER_SIZE_M,
+                   help=f"outer black-square side in metres (default {DEFAULT_MARKER_SIZE_M}, measured)")
     args = p.parse_args(argv)
 
     cfg = load_config(args.config)
@@ -322,6 +488,22 @@ def main(argv=None):
     except (ValueError, RuntimeError) as exc:
         print(f"ERROR: {exc}")
         return 2
+
+    pose_estimator = None
+    if args.allow_provisional and not args.calibration:
+        print("--allow-provisional only applies together with --calibration")
+        return 2
+    if args.calibration:
+        try:
+            camera = CameraModel.from_intrinsics_file(args.calibration,
+                                                      allow_provisional=args.allow_provisional)
+            pose_estimator = ArucoPoseEstimator(camera, marker_size_m=args.marker_size)
+        except ProvisionalCalibrationError as exc:
+            print(f"ERROR: {exc}\nAdd --allow-provisional to use it for development.")
+            return 2
+        except (CalibrationError, ValueError, RuntimeError) as exc:
+            print(f"ERROR: cannot use calibration: {exc}")
+            return 2
 
     cv2 = None
     if not args.no_display:
@@ -343,10 +525,17 @@ def main(argv=None):
     stats = LiveStats()
     log.info("URL %s | dictionary %s | ids %s", url, args.dictionary,
              args.ids if args.ids is not None else "all")
+    if pose_estimator is not None:
+        cam = pose_estimator.camera
+        log.info("Pose ON: %s | calibration %s%s | %dx%d | marker %.4f m | "
+                 "camera-relative marker position, not drone position",
+                 args.calibration, cam.quality_status,
+                 "" if cam.accepted else " (PROVISIONAL)", cam.image_size[0], cam.image_size[1],
+                 pose_estimator.marker_size_m)
     reader.start()
     try:
         run_live(reader, detector, stats, cv2, args.preview_width, args.seconds,
-                 display=not args.no_display)
+                 display=not args.no_display, pose_estimator=pose_estimator)
     except KeyboardInterrupt:
         log.info("Interrupted with Ctrl+C")
     finally:
@@ -371,6 +560,20 @@ def main(argv=None):
               f"({d['detection_rate'] * 100:.1f}%), mean side {d['mean_side_px']} px")
     if not s["per_id"]:
         print("  No markers detected.")
+    if pose_estimator is not None:
+        ps = s["pose"] or {}
+        label = "" if pose_estimator.camera.accepted else " - PROVISIONAL calibration"
+        print(f"Pose{label} (camera-relative, not drone position): "
+              f"{ps.get('frames_with_pose_attempt', 0)} frames, {ps.get('pose_ms_mean')} ms mean; "
+              f"status counts {ps.get('status_counts', {})}")
+        if ps.get("frames_refused_size_mismatch"):
+            print(f"  WARNING: {ps['frames_refused_size_mismatch']} frame(s) got no pose: "
+                  f"{stats.last_size_mismatch}")
+        for marker_id, d in (ps.get("per_id") or {}).items():
+            sd = f", spread (sd) {d['distance_sd_m'] * 1000:.1f} mm" if d["distance_sd_m"] is not None else ""
+            mean = f"{d['mean_distance_m']:.3f} m" if d["mean_distance_m"] else "-"
+            print(f"  id {marker_id}: {d['valid']} valid / {d['invalid']} invalid poses, "
+                  f"mean distance {mean}{sd}")
     print(f"Stream: {rstats.get('frames_received')} frames received, "
           f"{rstats.get('disconnects')} disconnect(s), "
           f"{rstats.get('bad_frames')} malformed frame(s) rejected by the reader")

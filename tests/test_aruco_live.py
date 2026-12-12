@@ -7,6 +7,9 @@ No phone, no printed markers and no calibration are needed:
     synthetic frames - markers 0 and 1 in two of every three frames, none in
     the third - and drops its first connection once.
   * The window path runs with OpenCV's window functions replaced by a fake.
+  * Pose (v2): 1280x720 frames with markers rendered at KNOWN poses, and
+    temporary calibration files (PASS, FAIL, broken). These check the
+    integration and arithmetic only - not real-world accuracy.
 
 Run from the project folder (PowerShell):
     python -m unittest tests.test_aruco_live -v
@@ -181,10 +184,10 @@ class LiveStatsTests(unittest.TestCase):
 # --------------------------------------------------------------------------
 
 class MjpegServer:
-    """Sends FRAME_WITH, FRAME_WITH, FRAME_WITHOUT, ... at `fps`.
-    The first connection is closed after `first_n` frames."""
+    """Sends FRAME_WITH, FRAME_WITH, FRAME_WITHOUT, ... at `fps` (or cycles
+    through `frames` if given). The first connection is closed after `first_n` frames."""
 
-    def __init__(self, fps=30.0, first_n=None):
+    def __init__(self, fps=30.0, first_n=None, frames=None):
         self.sent = 0
         self.connections = 0
         self.stopping = threading.Event()
@@ -210,7 +213,10 @@ class MjpegServer:
                     while not srv.stopping.is_set():
                         if conn == 1 and first_n is not None and n >= first_n:
                             return
-                        data = FRAME_WITHOUT if srv.sent % 3 == 2 else FRAME_WITH
+                        if frames:
+                            data = frames[srv.sent % len(frames)]
+                        else:
+                            data = FRAME_WITHOUT if srv.sent % 3 == 2 else FRAME_WITH
                         self.wfile.write(f"--{TOKEN}\r\nContent-Type: image/jpeg\r\n"
                                          f"Content-Length: {len(data)}\r\n\r\n".encode() + data + b"\r\n")
                         self.wfile.flush()
@@ -388,6 +394,289 @@ class MainTests(unittest.TestCase):
         with self.assertRaises(SystemExit) as cm:
             self.run_main(["--ids", "x"])
         self.assertEqual(cm.exception.code, 2)
+
+
+# --------------------------------------------------------------------------
+# Pose integration (v2)
+# --------------------------------------------------------------------------
+
+from src.markers import aruco_pose as AP      # noqa: E402
+
+PW, PH = 1280, 720
+PK = np.array([[953.24, 0.0, 634.09], [0.0, 952.38, 374.10], [0.0, 0.0, 1.0]])
+SIDE = 0.095
+# Truth for the rendered frames: marker 0 face-on, marker 3 tilted and turned
+TRUTH = {0: ((0.0, 0.0, 0.0), (-0.12, 0.02, 0.70)),
+         3: ((25.0, -15.0, 30.0), (0.14, -0.03, 0.85))}
+
+
+def facing_rvec(tilt_x=0.0, tilt_y=0.0, spin=0.0):
+    """Marker facing the camera (marker Z towards the camera), then tilted/turned."""
+    R = (cv2.Rodrigues(np.array([np.pi, 0.0, 0.0]))[0]
+         @ cv2.Rodrigues(np.array([np.radians(tilt_x), 0.0, 0.0]))[0]
+         @ cv2.Rodrigues(np.array([0.0, np.radians(tilt_y), 0.0]))[0]
+         @ cv2.Rodrigues(np.array([0.0, 0.0, np.radians(spin)]))[0])
+    return cv2.Rodrigues(R)[0].ravel()
+
+
+def render_pose_frame(markers, size=(PW, PH), K=PK, ss=4):
+    """BGR frame with DICT_4X4_50 markers rendered at known poses (pinhole, no distortion)."""
+    d = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+    big = np.full((size[1] * ss, size[0] * ss), 255, np.uint8)
+    n = 600
+    src = np.array([[-0.5, -0.5], [n - 0.5, -0.5], [n - 0.5, n - 0.5], [-0.5, n - 0.5]], np.float32)
+    for marker_id, rvec, tvec in markers:
+        quad, _ = cv2.projectPoints(AP.marker_object_points(SIDE), np.asarray(rvec, float),
+                                    np.asarray(tvec, float), K, None)
+        dst = (quad.reshape(4, 2) * ss + (ss - 1) / 2).astype(np.float32)
+        Hm = cv2.getPerspectiveTransform(src, dst)
+        cv2.warpPerspective(cv2.aruco.generateImageMarker(d, marker_id, n, borderBits=1), Hm,
+                            (big.shape[1], big.shape[0]), dst=big, borderMode=cv2.BORDER_TRANSPARENT)
+    return cv2.cvtColor(cv2.resize(big, size, interpolation=cv2.INTER_AREA), cv2.COLOR_GRAY2BGR)
+
+
+POSE_FRAME = render_pose_frame([(i, facing_rvec(*rot), t) for i, (rot, t) in TRUTH.items()])
+POSE_JPEG = jpeg(POSE_FRAME, quality=95)
+BLANK_JPEG = jpeg(np.full((PH, PW, 3), 255, np.uint8))
+
+
+def write_calib(path, status="PASS", size=(PW, PH), K=PK, dist=(0, 0, 0, 0, 0), **extra):
+    d = {"schema": "supra.camera_intrinsics", "schema_version": 1,
+         "image_width": size[0], "image_height": size[1],
+         "camera_matrix": np.asarray(K).tolist(), "dist_coeffs": list(dist),
+         "metadata": {"quality_status": status, "warnings": []}}
+    d.update(extra)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(d, f)
+    return path
+
+
+def estimator(status="PASS", **kw):
+    cam = AP.CameraModel.from_arrays(PK, np.zeros(5), (PW, PH), accepted=(status == "PASS"),
+                                     quality_status=status)
+    return AP.ArucoPoseEstimator(cam, marker_size_m=SIDE, **kw)
+
+
+def fake_pose(marker_id, d, valid=True):
+    t = np.array([0.0, 0.0, d])
+    return AP.MarkerPose(marker_id, AP.OK if valid else AP.HIGH_REPROJECTION_ERROR, SIDE,
+                         np.zeros((4, 2)), False, rvec=np.zeros(3), tvec_m=t,
+                         rotation_matrix=np.eye(3), reprojection_rms_px=0.2, reprojection_max_px=0.3)
+
+
+class PoseStatsTests(unittest.TestCase):
+
+    def test_record_poses(self):
+        s = AL.LiveStats(clock=FakeClock())
+        for k, d in enumerate((0.50, 0.52, 0.48)):
+            s.update(k + 1, fake_result([2]))
+            s.record_poses([fake_pose(2, d)], 0.4)
+        s.update(4, fake_result([2]))
+        s.record_poses([fake_pose(2, 9.9, valid=False)], 0.4)
+        s.update(5, fake_result([]))
+        s.record_poses([], 0.1)                                  # frame without markers
+        st = s.per_id[2]
+        self.assertEqual((st.poses_valid, st.poses_invalid), (3, 1))
+        self.assertAlmostEqual(st.mean_distance_m, 0.50)
+        self.assertAlmostEqual(st.distance_sd_m, 0.02, places=6)
+        self.assertFalse(st.last_pose.valid)
+        self.assertEqual(s.current_poses, [])
+        d = s.summary()
+        json.dumps(d)
+        self.assertEqual(d["pose"]["frames_with_pose_attempt"], 5)
+        self.assertEqual(d["pose"]["status_counts"], {"ok": 3, "high_reprojection_error": 1})
+        self.assertEqual(d["pose"]["per_id"]["2"]["valid"], 3)
+
+    def test_size_mismatch_record(self):
+        s = AL.LiveStats(clock=FakeClock())
+        s.update(1, fake_result([0]))
+        s.record_pose_size_mismatch("image is 640x480 but the intrinsics are for 1280x720")
+        self.assertFalse(s.current_frame_size_ok)
+        self.assertEqual(s.summary()["pose"]["frames_refused_size_mismatch"], 1)
+
+    def test_without_pose_nothing_changes(self):
+        s = AL.LiveStats(clock=FakeClock())
+        s.update(1, fake_result([0]))
+        self.assertIsNone(s.summary()["pose"])
+        text = " | ".join(t for t, _ in AL.overlay_lines(s, StreamState.CONNECTED, 30.0, 0.0, 100.0))
+        self.assertNotIn("POSE", text)
+
+
+class PoseOverlayTests(unittest.TestCase):
+
+    def test_banner_and_lines(self):
+        s = AL.LiveStats(clock=FakeClock())
+        s.update(1, fake_result([2]))
+        s.record_poses([fake_pose(2, 0.5)], 0.3)
+        prov = estimator("FAIL").camera
+        text = " | ".join(t for t, _ in AL.overlay_lines(s, StreamState.CONNECTED, 30.0, 0.0, 100.0, camera=prov))
+        self.assertIn("POSE PROVISIONAL (calibration FAIL)", text)
+        self.assertIn("not drone position", text)
+        self.assertIn("X +0.000 Y +0.000 Z +0.500 m, d 0.500 m", text)
+        ok = estimator("PASS").camera
+        text = " | ".join(t for t, _ in AL.overlay_lines(s, StreamState.CONNECTED, 30.0, 0.0, 100.0, camera=ok))
+        self.assertNotIn("PROVISIONAL", text)
+        self.assertIn("not drone position", text)
+        s.record_pose_size_mismatch("image is 640x480 but the intrinsics are for 1280x720")
+        text = " | ".join(t for t, _ in AL.overlay_lines(s, StreamState.CONNECTED, 30.0, 0.0, 100.0, camera=prov))
+        self.assertIn("NO POSE: image is 640x480", text)
+
+    def test_axes_drawn_only_for_valid_poses(self):
+        det = ArucoMarkerDetector().detect(POSE_FRAME)
+        est = estimator("FAIL")
+        poses = est.estimate(det)
+        self.assertTrue(all(p.valid for p in poses))
+        p0 = [p for p in poses if p.marker_id == 0][0]
+        # A point 60 % along the marker's X axis must turn red (BGR 0, 0, 255)
+        pt, _ = cv2.projectPoints(np.array([[0.6 * SIDE / 2, 0, 0]]), p0.rvec, p0.tvec_m, PK, None)
+        u, v = np.round(pt.ravel()).astype(int)
+        drawn = AL.draw_poses(POSE_FRAME.copy(), poses, est.camera, cv2)
+        b, g, r = drawn[v, u].astype(int)
+        self.assertGreater(r, 180); self.assertLess(g, 90); self.assertLess(b, 90)
+        # Same point with the pose marked invalid: no axes
+        bad = [AP.MarkerPose(p.marker_id, AP.HIGH_REPROJECTION_ERROR, p.marker_size_m, p.corners_px,
+                             False, p.rvec, p.tvec_m, p.rotation_matrix, 3.0, 4.0) for p in poses]
+        drawn_bad = AL.draw_poses(POSE_FRAME.copy(), bad, est.camera, cv2)
+        np.testing.assert_array_equal(drawn_bad[v, u], POSE_FRAME[v, u])
+        # Labels are drawn for both (beside the marker)
+        self.assertGreater(int(np.abs(drawn_bad.astype(int) - POSE_FRAME.astype(int)).sum()), 0)
+
+    def test_y_axis_points_to_marker_top(self):
+        """Convention check: the marker's +Y axis (green) goes towards corner 0/1 (its top)."""
+        det = ArucoMarkerDetector().detect(POSE_FRAME)
+        (p0,) = [p for p in estimator().estimate(det) if p.marker_id == 0]
+        tip, _ = cv2.projectPoints(np.array([[0, SIDE / 2, 0]]), p0.rvec, p0.tvec_m, PK, None)
+        top_mid = (p0.corners_px[0] + p0.corners_px[1]) / 2
+        self.assertLess(np.linalg.norm(tip.ravel() - top_mid), 1.5)
+
+
+class PoseLiveLoopTests(unittest.TestCase):
+
+    def setUp(self):
+        if not os.environ.get("SUPRA_TEST_LOGS"):           # main() tests switch logging on
+            logging.getLogger("supra").setLevel(logging.CRITICAL)
+
+    def run_loop(self, frames, est, seconds=2.0, **kw):
+        server = MjpegServer(fps=20, frames=frames, **kw)
+        reader = StreamReader(server.url, read_timeout=1.0, reconnect_delay=0.1).start()
+        try:
+            return AL.run_live(reader, ArucoMarkerDetector(), AL.LiveStats(), seconds=seconds,
+                               display=False, pose_estimator=est), reader.stats()
+        finally:
+            reader.stop()
+            server.close()
+
+    def test_poses_on_detected_markers_multiple(self):
+        stats, rs = self.run_loop([POSE_JPEG, POSE_JPEG, BLANK_JPEG], estimator(), seconds=2.5,
+                                  first_n=10)
+        self.assertGreaterEqual(rs["disconnects"], 1)               # reconnect still handled
+        self.assertGreater(stats.pose_frames, 10)
+        for marker_id, (rot, t) in TRUTH.items():
+            st = stats.per_id[marker_id]
+            self.assertGreater(st.poses_valid, 5, marker_id)
+            self.assertEqual(st.poses_invalid, 0)
+            true_d = float(np.linalg.norm(t))
+            self.assertLess(abs(st.mean_distance_m - true_d) / true_d, 0.01, marker_id)
+            np.testing.assert_allclose(st.last_pose.tvec_m, t, atol=0.01)
+        self.assertGreater(stats.frames_without_markers, 0)          # blank frames handled
+        self.assertEqual(set(stats.pose_status_counts), {"ok"})
+
+    def test_no_marker_frames(self):
+        stats, _ = self.run_loop([BLANK_JPEG], estimator(), seconds=1.0)
+        self.assertGreater(stats.pose_frames, 0)
+        self.assertEqual(sum(stats.pose_status_counts.values()), 0)
+        self.assertEqual(stats.per_id, {})
+
+    def test_invalid_pose_results(self):
+        stats, _ = self.run_loop([POSE_JPEG], estimator(max_reprojection_error_px=1e-9), seconds=1.0)
+        self.assertEqual(set(stats.pose_status_counts), {"high_reprojection_error"})
+        for marker_id in TRUTH:
+            self.assertEqual(stats.per_id[marker_id].poses_valid, 0)
+            self.assertGreater(stats.per_id[marker_id].poses_invalid, 0)
+
+    def test_size_mismatch_gives_no_pose(self):
+        stats, _ = self.run_loop([FRAME_WITH], estimator(), seconds=1.0)     # 640x480 frames
+        self.assertGreater(stats.pose_size_mismatches, 0)
+        self.assertEqual(stats.pose_frames, 0)
+        self.assertGreater(stats.per_id[0].frames_seen, 0)                    # detection continues
+        self.assertIn("640x480", stats.last_size_mismatch)
+
+    def test_display_with_pose(self):
+        server = MjpegServer(fps=20, frames=[POSE_JPEG])
+        reader = StreamReader(server.url).start()
+        shown = []
+
+        class Cap(FakeCV2):
+            def imshow(self, name, img):
+                super().imshow(name, img)
+                shown.append(img.copy())
+
+        try:
+            AL.run_live(reader, ArucoMarkerDetector(), AL.LiveStats(), Cap(frames=10),
+                        preview_width=960, seconds=10, display=True, pose_estimator=estimator("FAIL"))
+        finally:
+            reader.stop()
+            server.close()
+        self.assertEqual(shown[-1].shape, (540, 960, 3))
+        # Red X-axis pixels appear on the preview
+        img = shown[-1].astype(int)
+        red = (img[:, :, 2] > 200) & (img[:, :, 1] < 60) & (img[:, :, 0] < 60)
+        self.assertGreater(int(red.sum()), 20)
+
+
+class PoseMainTests(unittest.TestCase):
+
+    def run_main(self, argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = AL.main(argv)
+        return code, out.getvalue()
+
+    def test_calibration_options(self):
+        with tempfile.TemporaryDirectory() as d:
+            fail = write_calib(os.path.join(d, "fail.json"), "FAIL")
+            ok = write_calib(os.path.join(d, "pass.json"), "PASS")
+            broken = os.path.join(d, "broken.json")
+            with open(broken, "w") as f:
+                f.write("{ not json")
+            url = ["--url", "http://127.0.0.1:9/video", "--no-display", "--seconds", "0.5"]
+            code, out = self.run_main(url + ["--calibration", fail])
+            self.assertEqual(code, 2)
+            self.assertIn("--allow-provisional", out)
+            self.assertEqual(self.run_main(url + ["--calibration", broken])[0], 2)
+            self.assertEqual(self.run_main(url + ["--calibration", os.path.join(d, "none.json")])[0], 2)
+            self.assertEqual(self.run_main(url + ["--allow-provisional"])[0], 2)
+            self.assertEqual(self.run_main(url + ["--calibration", ok, "--marker-size", "0"])[0], 2)
+
+            server = MjpegServer(fps=20, frames=[POSE_JPEG])
+            try:
+                code, out = self.run_main(["--url", server.url, "--no-display", "--seconds", "1.5",
+                                           "--calibration", fail, "--allow-provisional"])
+            finally:
+                server.close()
+            self.assertEqual(code, 0)
+            self.assertIn("PROVISIONAL calibration (camera-relative, not drone position)", out)
+            self.assertIn("valid / 0 invalid poses, mean distance", out)
+
+            server = MjpegServer(fps=20, frames=[POSE_JPEG])
+            try:
+                code, out = self.run_main(["--url", server.url, "--no-display", "--seconds", "1.0",
+                                           "--calibration", ok])
+            finally:
+                server.close()
+            self.assertEqual(code, 0)
+            self.assertNotIn("PROVISIONAL", out)
+
+    def test_real_provisional_calibration_if_present(self):
+        path = os.path.join(ROOT, "data", "calibration", "results",
+                            "20261212_180800_20261212_181749", "camera_intrinsics.json")
+        if not os.path.exists(path):
+            self.skipTest("provisional calibration file not in this checkout")
+        with self.assertRaises(AP.ProvisionalCalibrationError):
+            AP.CameraModel.from_intrinsics_file(path)
+        cam = AP.CameraModel.from_intrinsics_file(path, allow_provisional=True)
+        self.assertEqual(cam.image_size, (1280, 720))
+        self.assertFalse(cam.accepted)
 
 
 if __name__ == "__main__":

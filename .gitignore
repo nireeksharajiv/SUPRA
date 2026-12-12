@@ -1,5 +1,26 @@
+# Python
 __pycache__/
 *.py[cod]
+*.pyd
+.pytest_cache/
+.mypy_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Runtime logs and recordings
 logs/
+recordings/
 raw.mjpeg
+*.mjpeg
+
+# Local webcam state
 ipwebcam_avail.json
+
+# IDE and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
