@@ -1,0 +1,12 @@
+2026-12-11 14:03:10,595 INFO    supra.tools.capture_calibration: Session folder: C:\Users\HP-VICTUS\Desktop\SUPRA\data\calibration\sessions\20261211_140308
+2026-12-11 14:03:10,596 INFO    supra.tools.capture_calibration: URL http://10.200.12.119:8080/video | IP Webcam settings: {'unavailable': '<urlopen error timed out>'}
+2026-12-11 14:03:10,604 INFO    supra.video.stream_reader: Stream reader started for http://10.200.12.119:8080/video
+2026-12-11 14:03:15,616 ERROR   supra.video.stream_reader: Cannot connect to http://10.200.12.119:8080/video: URLError: <urlopen error timed out> - retrying
+2026-12-11 14:03:21,632 INFO    supra.video.stream_reader: Cannot connect to http://10.200.12.119:8080/video: URLError: <urlopen error timed out> - retrying
+2026-12-11 14:03:28,651 INFO    supra.video.stream_reader: Cannot connect to http://10.200.12.119:8080/video: URLError: <urlopen error timed out> - retrying
+2026-12-11 14:03:37,656 INFO    supra.video.stream_reader: Cannot connect to http://10.200.12.119:8080/video: URLError: <urlopen error timed out> - retrying
+2026-12-11 14:03:50,672 INFO    supra.video.stream_reader: Cannot connect to http://10.200.12.119:8080/video: URLError: <urlopen error timed out> - retrying
+2026-12-11 14:04:05,680 INFO    supra.video.stream_reader: Cannot connect to http://10.200.12.119:8080/video: URLError: <urlopen error timed out> - retrying
+2026-12-11 14:04:20,703 INFO    supra.video.stream_reader: Cannot connect to http://10.200.12.119:8080/video: URLError: <urlopen error timed out> - retrying
+2026-12-11 14:04:35,723 INFO    supra.video.stream_reader: Cannot connect to http://10.200.12.119:8080/video: URLError: <urlopen error timed out> - retrying
+2026-12-11 14:04:50,736 INFO    supra.video.stream_reader: Cannot connect to http://10.200.12.119:8080/video: URLError: <urlopen error timed out> - retrying

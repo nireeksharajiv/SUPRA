@@ -1,0 +1,17 @@
+{
+  "url": "http://10.200.12.119:8080/video",
+  "ipwebcam_settings_start": {
+    "unavailable": "<urlopen error timed out>"
+  },
+  "python": "3.13.15",
+  "opencv": "5.1.0",
+  "tool": "tools/capture_calibration.py v1",
+  "started": "2026-12-11T14:03:10",
+  "session_dir": "C:\\Users\\HP-VICTUS\\Desktop\\SUPRA\\data\\calibration\\sessions\\20261211_140308",
+  "images_saved": 0,
+  "save_attempts_rejected": {},
+  "image_size": null,
+  "min_interval_s": 1.0,
+  "max_frame_age_s": 0.5,
+  "timestamp_note": "arrival_time is when the laptop finished reading the frame from the network, not when the camera captured it"
+}

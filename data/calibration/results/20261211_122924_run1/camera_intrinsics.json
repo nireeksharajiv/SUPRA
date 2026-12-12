@@ -1,0 +1,166 @@
+{
+  "schema": "supra.camera_intrinsics",
+  "schema_version": 1,
+  "image_width": 1280,
+  "image_height": 720,
+  "camera_model": "pinhole + OpenCV distortion",
+  "camera_matrix": [
+    [
+      929.1301893746636,
+      0.0,
+      617.2224494325916
+    ],
+    [
+      0.0,
+      927.1863311356879,
+      376.93656485416255
+    ],
+    [
+      0.0,
+      0.0,
+      1.0
+    ]
+  ],
+  "fx": 929.1301893746636,
+  "fy": 927.1863311356879,
+  "cx": 617.2224494325916,
+  "cy": 376.93656485416255,
+  "dist_model": "k1k2p1p2",
+  "dist_names": [
+    "k1",
+    "k2",
+    "p1",
+    "p2",
+    "k3"
+  ],
+  "dist_coeffs": [
+    0.23552503165460636,
+    -0.6353761011185899,
+    0.001858860572927165,
+    -0.006069521134777566,
+    0.0
+  ],
+  "std_intrinsics": {
+    "fx": 1.101510987733258,
+    "fy": 1.09296590692591,
+    "cx": 1.2352788314389092,
+    "cy": 0.9387067649233913,
+    "k1": 0.003642393732399246,
+    "k2": 0.014501804483555841,
+    "p1": 0.00040229711349724126,
+    "p2": 0.0006982429857220046,
+    "k3": 0.0
+  },
+  "rms_reprojection_error_px": 0.3634142957667796,
+  "views_used": 50,
+  "points_used": 2700,
+  "calibration_flags": 128,
+  "units": {
+    "camera_matrix": "pixels",
+    "board": "metres",
+    "pixel_convention": "OpenCV: centre of pixel (0,0) at (0,0)"
+  },
+  "metadata": {
+    "calibration_date": "2026-12-11T12:37:27",
+    "tool": "tools/run_calibration.py v1",
+    "opencv_version": "5.1.0",
+    "numpy_version": "2.5.5",
+    "python_version": "3.13.15",
+    "session_dir": "C:\\Users\\HP-VICTUS\\Desktop\\SUPRA\\data\\calibration\\sessions\\20261211_122924",
+    "board": {
+      "spec_file": "C:\\Users\\HP-VICTUS\\Desktop\\SUPRA\\data\\calibration\\boards\\checkerboard_9x6_23mm_A4.json",
+      "inner_corners_cols": 9,
+      "inner_corners_rows": 6,
+      "square_size_mm_measured": 21.8375,
+      "square_size_mm_nominal": 23.0
+    },
+    "detector": "classic",
+    "images_found": 50,
+    "images_with_valid_board": 50,
+    "images_used": 50,
+    "rejected_images": [],
+    "excluded_images": [],
+    "flagged_outliers": [
+      "calib_0009.jpg"
+    ],
+    "outlier_rule": "flag a view if its RMS > max(2.0 x median view RMS, 0.5 px); exclusion only on request, one round, at most 10% of views",
+    "quality_status": "FAIL",
+    "quality_checks": [
+      {
+        "name": "views used",
+        "value": "50",
+        "target": ">= 25",
+        "status": "PASS",
+        "note": ""
+      },
+      {
+        "name": "overall RMS reprojection error",
+        "value": "0.363 px",
+        "target": "<= 0.5 px",
+        "status": "PASS",
+        "note": ""
+      },
+      {
+        "name": "sigma(fx) / fx",
+        "value": "0.119 %",
+        "target": "<= 0.5 %",
+        "status": "PASS",
+        "note": ""
+      },
+      {
+        "name": "sigma(fy) / fy",
+        "value": "0.118 %",
+        "target": "<= 0.5 %",
+        "status": "PASS",
+        "note": ""
+      },
+      {
+        "name": "sigma(cx)",
+        "value": "1.24 px",
+        "target": "<= 2.0 px",
+        "status": "PASS",
+        "note": ""
+      },
+      {
+        "name": "sigma(cy)",
+        "value": "0.94 px",
+        "target": "<= 2.0 px",
+        "status": "PASS",
+        "note": ""
+      },
+      {
+        "name": "image coverage (6 x 4 cells)",
+        "value": "58 % of cells, 0/4 corner cells",
+        "target": ">= 80 % and 4/4 corner cells",
+        "status": "FAIL",
+        "note": "distortion is weakly constrained where no corners were observed"
+      },
+      {
+        "name": "fx / fy",
+        "value": "1.0021",
+        "target": "within 1 % of 1",
+        "status": "PASS",
+        "note": "phone sensors have square pixels; a large deviation suggests a problem"
+      },
+      {
+        "name": "principal point offset from image centre",
+        "value": "2.4 % of image size",
+        "target": "<= 5 %",
+        "status": "PASS",
+        "note": ""
+      }
+    ],
+    "warnings": [
+      "IP Webcam focus mode was 'continuous-picture' during capture. The lens may have refocused between images, which changes the focal length; these intrinsics are provisional until repeated with focus locked."
+    ],
+    "ipwebcam_settings_at_capture": {
+      "video_size": "1280x720",
+      "focusmode": "continuous-picture",
+      "zoom": "100",
+      "quality": "49",
+      "orientation": "landscape",
+      "focal_length": "4.69"
+    },
+    "originals_unchanged": true
+  }
+}

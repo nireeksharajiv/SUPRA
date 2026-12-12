@@ -1,0 +1,394 @@
+r"""
+Tests for tools/aruco_live.py (live ArUco detection preview).
+
+No phone, no printed markers and no calibration are needed:
+  * LiveStats is tested with hand-made DetectionResults and a fake clock.
+  * The live loop runs against a local MJPEG server (127.0.0.1) that sends
+    synthetic frames - markers 0 and 1 in two of every three frames, none in
+    the third - and drops its first connection once.
+  * The window path runs with OpenCV's window functions replaced by a fake.
+
+Run from the project folder (PowerShell):
+    python -m unittest tests.test_aruco_live -v
+"""
+
+import contextlib
+import importlib.util
+import io
+import json
+import logging
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
+
+import cv2
+import numpy as np
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from src.markers.aruco_detector import (ArucoMarkerDetector, DetectionResult,   # noqa: E402
+                                        MarkerDetection)
+from src.video.stream_reader import FramePacket, StreamReader, StreamState      # noqa: E402
+
+_spec = importlib.util.spec_from_file_location("aruco_live", os.path.join(ROOT, "tools", "aruco_live.py"))
+AL = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(AL)
+
+if not os.environ.get("SUPRA_TEST_LOGS"):
+    logging.getLogger("supra").setLevel(logging.CRITICAL)
+
+TOKEN = "Ba4oTvQMY8ew04N8dcnM"
+W, H = 640, 480
+
+
+def marker_frame(ids_and_pos, size=(W, H), side=120):
+    """White frame with DICT_4X4_50 markers (white around them) at given top-left positions."""
+    d = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+    img = np.full((size[1], size[0]), 255, np.uint8)
+    for marker_id, (x, y) in ids_and_pos:
+        img[y:y + side, x:x + side] = cv2.aruco.generateImageMarker(d, marker_id, side, borderBits=1)
+    return cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+
+
+def jpeg(img, quality=90):
+    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, quality])
+    assert ok
+    return buf.tobytes()
+
+
+FRAME_WITH = jpeg(marker_frame([(0, (80, 150)), (1, (400, 150))]))
+FRAME_WITHOUT = jpeg(marker_frame([]))
+
+
+def fake_result(ids, side=100.0):
+    markers = []
+    for k, i in enumerate(ids):
+        x = 10 + 200 * k
+        c = np.array([[x, 10], [x + side, 10], [x + side, 10 + side], [x, 10 + side]], np.float32)
+        markers.append(MarkerDetection(i, c))
+    return DetectionResult(markers, [], (W, H), 2.0)
+
+
+class FakeClock:
+    def __init__(self, t=100.0):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+# --------------------------------------------------------------------------
+# LiveStats and helpers
+# --------------------------------------------------------------------------
+
+class LiveStatsTests(unittest.TestCase):
+
+    def test_counts_and_rates(self):
+        clk = FakeClock()
+        s = AL.LiveStats(clock=clk)
+        for seq, ids in ((1, [0, 1]), (2, [0]), (3, []), (4, [0, 0])):
+            clk.t += 0.1
+            s.update(seq, fake_result(ids))
+        self.assertEqual(s.processed, 4)
+        self.assertEqual(s.frames_with_markers, 3)
+        self.assertEqual(s.frames_without_markers, 1)
+        self.assertEqual(s.per_id[0].frames_seen, 3)        # duplicate in one frame counts once
+        self.assertEqual(s.per_id[0].detections, 4)
+        self.assertAlmostEqual(s.detection_rate(0), 0.75)
+        self.assertAlmostEqual(s.detection_rate(1), 0.25)
+        self.assertEqual(s.detection_rate(9), 0.0)
+        self.assertAlmostEqual(s.per_id[1].mean_side_px, 100.0)
+        self.assertEqual(s.current_ids, [0, 0])
+        self.assertEqual(s.skipped, 0)
+
+    def test_skipped_frames_from_seq_gaps(self):
+        s = AL.LiveStats(clock=FakeClock())
+        s.update(1, fake_result([]))
+        s.update(2, fake_result([]))
+        s.update(5, fake_result([]))      # 3 and 4 were replaced before processing
+        s.record_decode_failure(6)
+        s.update(10, fake_result([]))     # 7, 8, 9 skipped
+        self.assertEqual(s.skipped, 5)
+        self.assertEqual(s.decode_failures, 1)
+        self.assertEqual(s.processed, 4)
+
+    def test_fps(self):
+        clk = FakeClock(100.0)
+        s = AL.LiveStats(clock=clk, window_s=2.0)
+        for k in range(40):                       # 20 FPS for 2 s
+            clk.t = 100.0 + 0.05 * (k + 1)
+            s.update(k + 1, fake_result([]))
+        self.assertAlmostEqual(s.processing_fps(), 20.0, delta=0.6)
+        history = [(0, 100.0 + k / 30.0, k, 1000, 1) for k in range(1, 61)]   # 30 FPS arrivals
+        self.assertAlmostEqual(s.received_fps(history), 30.0, delta=1.0)
+        clk.t += 5.0                                # nothing for 5 s
+        self.assertEqual(s.processing_fps(), 0.0)
+        self.assertEqual(s.received_fps(history), 0.0)
+
+    def test_summary(self):
+        clk = FakeClock()
+        s = AL.LiveStats(clock=clk)
+        clk.t += 1.0
+        s.update(1, fake_result([3]))
+        d = s.summary()
+        json.dumps(d)                                # serialisable
+        self.assertEqual(d["frames_processed"], 1)
+        self.assertEqual(d["per_id"]["3"]["frames_seen"], 1)
+        self.assertEqual(d["per_id"]["3"]["detection_rate"], 1.0)
+
+    def test_process_packet(self):
+        det = ArucoMarkerDetector()
+        pkt = FramePacket(jpeg=FRAME_WITH, seq=1, arrival_time=0, arrival_mono=0,
+                          size_bytes=len(FRAME_WITH))
+        image, result = AL.process_packet(pkt, det)
+        self.assertEqual(image.shape, (H, W, 3))
+        self.assertEqual(result.ids, [0, 1])
+        bad = FramePacket(jpeg=b"\xff\xd8 not a jpeg \xff\xd9", seq=2, arrival_time=0,
+                          arrival_mono=0, size_bytes=20)
+        self.assertEqual(AL.process_packet(bad, det), (None, None))
+
+    def test_overlay_lines(self):
+        s = AL.LiveStats(clock=FakeClock())
+        s.update(1, fake_result([]))
+        text = " | ".join(t for t, _ in AL.overlay_lines(s, StreamState.CONNECTED, 30.0, 0.02, 100.0))
+        self.assertIn("received 30.0 FPS", text)
+        self.assertIn("No markers in this frame", text)
+        s.update(2, fake_result([4]))
+        lines = AL.overlay_lines(s, StreamState.RECONNECTING, 0.0, 3.5, 100.0)
+        text = " | ".join(t for t, _ in lines)
+        self.assertIn("RECONNECTING", text)
+        self.assertIn("3.5 s old", text)
+        self.assertIn("Markers now: 4", text)
+        self.assertIn("id 4:  50.0% of frames", text)
+
+    def test_parse_ids(self):
+        self.assertEqual(AL.parse_ids("0,1, 4"), [0, 1, 4])
+        self.assertIsNone(AL.parse_ids(""))
+        for bad in ("a,b", "1,-2"):
+            with self.assertRaises(Exception):
+                AL.parse_ids(bad)
+
+
+# --------------------------------------------------------------------------
+# Local MJPEG server with synthetic marker frames
+# --------------------------------------------------------------------------
+
+class MjpegServer:
+    """Sends FRAME_WITH, FRAME_WITH, FRAME_WITHOUT, ... at `fps`.
+    The first connection is closed after `first_n` frames."""
+
+    def __init__(self, fps=30.0, first_n=None):
+        self.sent = 0
+        self.connections = 0
+        self.stopping = threading.Event()
+        srv = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.0"
+
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                if not self.path.startswith("/video"):
+                    self.send_error(404)
+                    return
+                srv.connections += 1
+                conn = srv.connections
+                self.send_response(200)
+                self.send_header("Content-Type", f"multipart/x-mixed-replace;boundary={TOKEN}")
+                self.end_headers()
+                n = 0
+                try:
+                    while not srv.stopping.is_set():
+                        if conn == 1 and first_n is not None and n >= first_n:
+                            return
+                        data = FRAME_WITHOUT if srv.sent % 3 == 2 else FRAME_WITH
+                        self.wfile.write(f"--{TOKEN}\r\nContent-Type: image/jpeg\r\n"
+                                         f"Content-Length: {len(data)}\r\n\r\n".encode() + data + b"\r\n")
+                        self.wfile.flush()
+                        srv.sent += 1
+                        n += 1
+                        time.sleep(1.0 / fps)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    pass
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.httpd.daemon_threads = True
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}/video"
+
+    def close(self):
+        self.stopping.set()
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+class FakeCV2:
+    """Real cv2, except window and keyboard functions; quits after `frames` shown."""
+
+    def __init__(self, frames=15):
+        self.frames = frames
+        self.shown = []
+
+    def __getattr__(self, name):
+        return getattr(cv2, name)
+
+    def namedWindow(self, *a, **k):
+        pass
+
+    def imshow(self, name, img):
+        self.shown.append(img.shape)
+
+    def waitKey(self, ms):
+        return ord("q") if len(self.shown) >= self.frames else -1
+
+    def getWindowProperty(self, *a):
+        return 1.0
+
+    def destroyAllWindows(self):
+        pass
+
+
+class SlowDetector:
+    """Wraps the real detector and adds 80 ms per frame."""
+
+    def __init__(self):
+        self.inner = ArucoMarkerDetector()
+
+    def detect(self, image):
+        time.sleep(0.08)
+        return self.inner.detect(image)
+
+
+class LiveLoopTests(unittest.TestCase):
+
+    def test_headless_with_reconnect(self):
+        server = MjpegServer(fps=30, first_n=20)
+        reader = StreamReader(server.url, read_timeout=1.0, reconnect_delay=0.1).start()
+        try:
+            stats = AL.run_live(reader, ArucoMarkerDetector(), AL.LiveStats(),
+                                seconds=3.0, display=False)
+        finally:
+            reader.stop()
+            server.close()
+        rs = reader.stats()
+        self.assertGreaterEqual(rs["disconnects"], 1)
+        self.assertGreaterEqual(server.connections, 2)
+        self.assertGreater(stats.last_seq, 20)           # kept processing after the reconnect
+        self.assertGreater(stats.processed, 30)
+        self.assertEqual(sorted(stats.per_id), [0, 1])
+        for i in (0, 1):                                 # markers in 2 of every 3 frames
+            self.assertAlmostEqual(stats.detection_rate(i), 2 / 3, delta=0.15)
+        self.assertGreater(stats.frames_without_markers, 0)
+        self.assertEqual(stats.decode_failures, 0)
+
+    def test_latest_frame_policy_with_slow_processing(self):
+        server = MjpegServer(fps=30)
+        reader = StreamReader(server.url).start()
+        try:
+            stats = AL.run_live(reader, SlowDetector(), AL.LiveStats(), seconds=2.0, display=False)
+            received = reader.stats()["frames_received"]
+        finally:
+            reader.stop()
+            server.close()
+        self.assertLessEqual(stats.processed, 2.0 / 0.08 + 2)  # bounded by the slow detector
+        self.assertGreater(stats.skipped, 10)                  # newer frames replaced older ones
+        # every received frame is either processed or counted as skipped - nothing waits in a queue
+        self.assertLessEqual(stats.processed + stats.skipped, received)
+        self.assertGreaterEqual(stats.processed + stats.skipped, received - 3)
+
+    def test_display_path_with_fake_window(self):
+        server = MjpegServer(fps=30)
+        reader = StreamReader(server.url).start()
+        fake = FakeCV2(frames=15)
+        try:
+            stats = AL.run_live(reader, ArucoMarkerDetector(), AL.LiveStats(), fake,
+                                preview_width=320, seconds=10.0, display=True)
+        finally:
+            reader.stop()
+            server.close()
+        self.assertGreaterEqual(len(fake.shown), 15)
+        self.assertIn((240, 320, 3), fake.shown)          # preview scaled to 320 wide
+        self.assertGreater(stats.processed, 0)
+
+    def test_no_stream(self):
+        reader = StreamReader("http://127.0.0.1:9/video", connect_timeout=0.3,
+                              reconnect_delay=0.1).start()       # nothing listens on port 9
+        fake = FakeCV2(frames=10)
+        try:
+            stats = AL.run_live(reader, ArucoMarkerDetector(), AL.LiveStats(), fake,
+                                seconds=5.0, display=True)
+        finally:
+            reader.stop()
+        self.assertEqual(stats.processed, 0)
+        self.assertEqual(len(fake.shown), 10)              # window kept updating
+
+
+class MainTests(unittest.TestCase):
+
+    def run_main(self, argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = AL.main(argv)
+        return code, out.getvalue()
+
+    def test_headless_run(self):
+        server = MjpegServer(fps=30)
+        try:
+            code, out = self.run_main(["--url", server.url, "--no-display", "--seconds", "1.5"])
+        finally:
+            server.close()
+        self.assertEqual(code, 0)
+        self.assertIn("Processed", out)
+        self.assertIn("id 0: seen in", out)
+        self.assertIn("id 1: seen in", out)
+
+    def test_allowed_ids(self):
+        server = MjpegServer(fps=30)
+        try:
+            code, out = self.run_main(["--url", server.url, "--no-display", "--seconds", "1.0",
+                                       "--ids", "1"])
+        finally:
+            server.close()
+        self.assertEqual(code, 0)
+        self.assertIn("id 1: seen in", out)
+        self.assertNotIn("id 0: seen in", out)
+
+    def test_display_main_with_fake_window(self):
+        server = MjpegServer(fps=30)
+        fake = FakeCV2(frames=10)
+        try:
+            with mock.patch.dict(sys.modules, {"cv2": fake}):
+                code, out = self.run_main(["--url", server.url, "--preview-width", "0"])
+        finally:
+            server.close()
+        self.assertEqual(code, 0)
+        self.assertIn((H, W, 3), fake.shown)
+
+    def test_argument_errors(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = os.path.join(d, "cfg.json")
+            with open(cfg, "w") as f:
+                json.dump({"stream_url": "http://PHONE_IP:8080/video"}, f)
+            self.assertEqual(self.run_main(["--config", cfg, "--no-display", "--seconds", "1"])[0], 2)
+        self.assertEqual(self.run_main(["--url", "http://127.0.0.1:9/video", "--no-display"])[0], 2)
+        self.assertEqual(self.run_main(["--url", "http://127.0.0.1:9/video", "--no-display",
+                                        "--seconds", "1", "--dictionary", "DICT_NOPE"])[0], 2)
+        with self.assertRaises(SystemExit) as cm:
+            self.run_main(["--help"])
+        self.assertEqual(cm.exception.code, 0)
+        with self.assertRaises(SystemExit) as cm:
+            self.run_main(["--ids", "x"])
+        self.assertEqual(cm.exception.code, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
