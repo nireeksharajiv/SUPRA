@@ -24,3 +24,10 @@ ipwebcam_avail.json
 .idea/
 .DS_Store
 Thumbs.db
+
+# SUPRA ML local data and generated files
+/ml/dataset/
+/ml/models/
+/ml/results/
+/ml/weights/
+/ml/.venv/
