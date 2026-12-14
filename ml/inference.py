@@ -17,7 +17,9 @@ MODEL_PATH = Path(
     r"D:\SUPRA_DATASET\supra_camera\models\supra_mobilenetv3_best.pth"
 )
 
-CLASS_NAMES = ["clean", "dusty", "damaged"]
+# Alphabetical order matching torchvision.datasets.ImageFolder
+CLASS_NAMES = ["clean", "damaged", "dusty"]
+CLASS_TO_IDX = {name: idx for idx, name in enumerate(CLASS_NAMES)}
 
 IMAGE_SIZE = 224
 
@@ -43,6 +45,60 @@ transform = transforms.Compose([
 ])
 
 
+def resolve_checkpoint_classes(checkpoint, expected_classes=CLASS_NAMES):
+    """Extract and validate ordered class names and class_to_idx from a checkpoint."""
+
+    if not isinstance(checkpoint, dict):
+        raise ValueError("Checkpoint must be a dictionary.")
+
+    expected = list(expected_classes)
+    class_to_idx = checkpoint.get("class_to_idx")
+    checkpoint_classes = checkpoint.get("classes")
+
+    if class_to_idx is not None:
+        if not isinstance(class_to_idx, dict) or not class_to_idx:
+            raise ValueError(f"Invalid checkpoint class_to_idx: {class_to_idx!r}")
+
+        for name, idx in class_to_idx.items():
+            if not isinstance(name, str) or isinstance(idx, bool) or not isinstance(idx, int):
+                raise ValueError(f"Invalid class_to_idx entry: {name!r}: {idx!r}")
+
+        if sorted(class_to_idx.values()) != list(range(len(class_to_idx))):
+            raise ValueError(
+                f"Checkpoint class_to_idx indices must be contiguous 0..N-1: {class_to_idx}"
+            )
+
+        ordered_classes = [
+            name
+            for name, _ in sorted(class_to_idx.items(), key=lambda item: item[1])
+        ]
+
+        if checkpoint_classes is not None and list(checkpoint_classes) != ordered_classes:
+            raise ValueError(
+                f"Checkpoint 'classes' {list(checkpoint_classes)} does not match "
+                f"'class_to_idx' {class_to_idx}"
+            )
+
+        if len(ordered_classes) != len(expected) or set(ordered_classes) != set(expected):
+            raise ValueError(
+                f"Unexpected classes: {ordered_classes} (expected {expected})"
+            )
+
+        return ordered_classes, dict(class_to_idx)
+
+    if checkpoint_classes is None:
+        raise ValueError("Checkpoint is missing both 'class_to_idx' and 'classes'.")
+
+    ordered_classes = list(checkpoint_classes)
+    if ordered_classes != expected:
+        raise ValueError(
+            f"Unexpected classes without class_to_idx: {ordered_classes} "
+            f"(expected {expected})"
+        )
+
+    return ordered_classes, {name: idx for idx, name in enumerate(ordered_classes)}
+
+
 # ==================================================
 # SUPRA CLASSIFIER
 # ==================================================
@@ -59,7 +115,8 @@ class SUPRAClassifier:
         self.allow_untrained = allow_untrained
 
         self.device = DEVICE
-        self.classes = CLASS_NAMES
+        self.classes = list(CLASS_NAMES)
+        self.class_to_idx = dict(CLASS_TO_IDX)
 
         self.model = None
         self.is_trained = False
@@ -80,11 +137,6 @@ class SUPRAClassifier:
             self.model.classifier[-1].in_features
         )
 
-        self.model.classifier[-1] = nn.Linear(
-            input_features,
-            len(self.classes)
-        )
-
         if self.model_path.exists():
 
             checkpoint = torch.load(
@@ -93,12 +145,15 @@ class SUPRAClassifier:
                 weights_only=True
             )
 
-            checkpoint_classes = checkpoint["classes"]
+            self.classes, self.class_to_idx = resolve_checkpoint_classes(
+                checkpoint,
+                expected_classes=CLASS_NAMES
+            )
 
-            if checkpoint_classes != self.classes:
-                raise ValueError(
-                    f"Unexpected classes: {checkpoint_classes}"
-                )
+            self.model.classifier[-1] = nn.Linear(
+                input_features,
+                len(self.classes)
+            )
 
             self.model.load_state_dict(
                 checkpoint["model_state_dict"]
@@ -109,6 +164,11 @@ class SUPRAClassifier:
             print("Trained SUPRA model loaded.")
 
         elif self.allow_untrained:
+
+            self.model.classifier[-1] = nn.Linear(
+                input_features,
+                len(self.classes)
+            )
 
             print(
                 "WARNING: No trained checkpoint found."

@@ -1,6 +1,11 @@
 
 from pathlib import Path
 import json
+import sys
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 import torch
 import torch.nn as nn
@@ -15,6 +20,8 @@ from sklearn.metrics import (
 )
 
 import matplotlib.pyplot as plt
+
+from ml.inference import CLASS_NAMES, resolve_checkpoint_classes
 
 
 # ==================================================
@@ -73,7 +80,10 @@ def load_model():
         weights_only=True
     )
 
-    classes = checkpoint["classes"]
+    classes, class_to_idx = resolve_checkpoint_classes(
+        checkpoint,
+        expected_classes=CLASS_NAMES
+    )
 
     model = models.mobilenet_v3_small(
         weights=None
@@ -93,7 +103,7 @@ def load_model():
     model.to(DEVICE)
     model.eval()
 
-    return model, classes
+    return model, classes, class_to_idx
 
 
 # ==================================================
@@ -148,16 +158,17 @@ def main():
         exist_ok=True
     )
 
-    model, classes = load_model()
+    model, classes, class_to_idx = load_model()
 
     test_data = datasets.ImageFolder(
         test_dir,
         transform=transform
     )
 
-    if test_data.classes != classes:
+    if test_data.classes != classes or test_data.class_to_idx != class_to_idx:
         raise ValueError(
-            "Test dataset classes do not match model classes."
+            "Test dataset classes do not match model classes: "
+            f"test={test_data.class_to_idx}, model={class_to_idx}"
         )
 
     if len(test_data) == 0:
@@ -165,6 +176,7 @@ def main():
 
     print("Device:", DEVICE)
     print("Classes:", classes)
+    print("Class mapping:", class_to_idx)
     print("Test images:", len(test_data))
 
     test_loader = DataLoader(
@@ -244,6 +256,7 @@ def main():
         "classification_report": report,
         "confusion_matrix": matrix.tolist(),
         "classes": classes,
+        "class_to_idx": class_to_idx,
         "test_images": len(test_data)
     }
 

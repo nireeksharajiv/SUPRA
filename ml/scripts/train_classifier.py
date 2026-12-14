@@ -2,13 +2,20 @@
 from pathlib import Path
 import copy
 import json
+import sys
 import time
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 from torchvision import datasets, transforms, models
 from torchvision.models import MobileNet_V3_Small_Weights
+
+from ml.inference import CLASS_NAMES as CLASSES
 
 
 # ==================================================
@@ -25,8 +32,6 @@ MODEL_DIR = Path(
 
 MODEL_PATH = MODEL_DIR / "supra_mobilenetv3_best.pth"
 INFO_PATH = MODEL_DIR / "model_info.json"
-
-CLASSES = ["clean", "dusty", "damaged"]
 
 IMAGE_SIZE = 224
 BATCH_SIZE = 16
@@ -101,16 +106,18 @@ def load_datasets():
         transform=eval_transform
     )
 
-    if train_data.classes != CLASSES:
+    expected_class_to_idx = {name: idx for idx, name in enumerate(CLASSES)}
+
+    if train_data.classes != CLASSES or train_data.class_to_idx != expected_class_to_idx:
         raise ValueError(
-            f"Expected classes {CLASSES}, "
-            f"found {train_data.classes}"
+            f"Expected classes {CLASSES} ({expected_class_to_idx}), "
+            f"found {train_data.classes} ({train_data.class_to_idx})"
         )
 
-    if val_data.classes != CLASSES:
+    if val_data.classes != CLASSES or val_data.class_to_idx != train_data.class_to_idx:
         raise ValueError(
-            f"Validation classes do not match: "
-            f"{val_data.classes}"
+            f"Validation classes do not match training: "
+            f"{val_data.classes} ({val_data.class_to_idx})"
         )
 
     if len(train_data) == 0 or len(val_data) == 0:
@@ -119,6 +126,7 @@ def load_datasets():
     print("\nDataset summary")
     print("-------------------------")
     print("Classes:", train_data.classes)
+    print("Class mapping:", train_data.class_to_idx)
     print("Training images:", len(train_data))
     print("Validation images:", len(val_data))
 
@@ -319,7 +327,8 @@ def main():
 
             torch.save({
                 "model_state_dict": best_state,
-                "classes": CLASSES,
+                "classes": train_data.classes,
+                "class_to_idx": train_data.class_to_idx,
                 "image_size": IMAGE_SIZE,
                 "architecture": "mobilenet_v3_small"
             }, MODEL_PATH)
@@ -342,7 +351,8 @@ def main():
 
     info = {
         "architecture": "mobilenet_v3_small",
-        "classes": CLASSES,
+        "classes": train_data.classes,
+        "class_to_idx": train_data.class_to_idx,
         "image_size": IMAGE_SIZE,
         "best_validation_accuracy": best_accuracy,
         "training_seconds": elapsed,

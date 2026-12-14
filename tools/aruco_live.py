@@ -490,17 +490,14 @@ def draw_overlay(canvas, lines, cv2):
 
 
 def run_live(reader, detector, stats, cv2=None, preview_width=960, seconds=0.0,
-<<<<<<< HEAD
-             display=True, pose_estimator=None, pose_logger=None):
-=======
-             display=True, pose_estimator=None, ml_worker=None):
->>>>>>> 2d8585c (Integrate asynchronous solar panel ML classification with ArUco pipeline)
+             display=True, pose_estimator=None, pose_logger=None, ml_worker=None):
     """Main loop. Stops on Q/Esc, window close, or after `seconds` (> 0).
     Only the newest frame is fetched (get_latest), so the loop never falls
     behind: frames that arrive while it is busy are counted as skipped.
     With pose_estimator (ArucoPoseEstimator), each processed frame's markers
     also get a camera-relative pose; detection is unchanged. With pose_logger
-    (PoseCsvLogger), every processed frame's pose outcome is also written to CSV."""
+    (PoseCsvLogger), every processed frame's pose outcome is also written to CSV.
+    With ml_worker (SUPRAVideoWorker), latest ML status is overlaid."""
     import numpy as np
     if display:
         cv2.namedWindow(WINDOW, cv2.WINDOW_AUTOSIZE)
@@ -642,11 +639,9 @@ def main(argv=None):
                         "(poses are then labelled PROVISIONAL)")
     p.add_argument("--marker-size", type=float, default=DEFAULT_MARKER_SIZE_M,
                    help=f"outer black-square side in metres (default {DEFAULT_MARKER_SIZE_M}, measured)")
-<<<<<<< HEAD
     p.add_argument("--pose-csv", metavar="PATH",
                    help="CSV file for the per-frame pose log (needs --calibration; must not "
                         "exist yet). Default: data/logs/pose/pose_<date>_<time>.csv")
-=======
     ml_group = p.add_mutually_exclusive_group()
     ml_group.add_argument("--ml", action="store_true",
                           help="enable trained solar-panel ML classification")
@@ -654,7 +649,6 @@ def main(argv=None):
                           help="run explicitly untrained ML demo; outputs are NOT classifications")
     p.add_argument("--ml-interval", type=float, default=1.0,
                    help="minimum interval between ML inferences in seconds (default: 1.0)")
->>>>>>> 2d8585c (Integrate asynchronous solar panel ML classification with ArUco pipeline)
     args = p.parse_args(argv)
 
     if args.ml_interval < 0:
@@ -710,36 +704,9 @@ def main(argv=None):
                           max_reconnect_delay=float(rcfg.get("max_reconnect_delay_s", 10.0)),
                           username=rcfg.get("username"), password=rcfg.get("password"))
     stats = LiveStats()
-<<<<<<< HEAD
     pose_logger = None
-=======
     ml_worker = None
     ml_enabled = args.ml or args.ml_demo
-    if ml_enabled:
-        try:
-            # Lazy import: default ArUco-only mode does not load PyTorch.
-            from ml.inference import SUPRAClassifier
-            from ml.video_worker import SUPRAVideoWorker
-
-            classifier = SUPRAClassifier(allow_untrained=args.ml_demo)
-            ml_worker = SUPRAVideoWorker(
-                reader,
-                classifier=classifier,
-                inference_interval=args.ml_interval,
-            )
-            if args.ml_demo:
-                log.warning("ML DEMO MODE: model is untrained; no valid class predictions will be shown.")
-            else:
-                log.info("Trained ML classification enabled.")
-        except Exception as exc:
-            # ML is optional: a missing checkpoint or ML initialization error
-            # must not prevent the ArUco camera pipeline from running.
-            log.error("ML initialization failed; continuing with ArUco only: %s", exc)
-            ml_worker = None
-
-    log.info("URL %s | dictionary %s | ids %s", url, args.dictionary,
-             args.ids if args.ids is not None else "all")
->>>>>>> 2d8585c (Integrate asynchronous solar panel ML classification with ArUco pipeline)
     if pose_estimator is not None:
         csv_path = args.pose_csv or default_pose_csv_path()
         try:
@@ -755,7 +722,6 @@ def main(argv=None):
     root.setLevel(logging.INFO)
     root.addHandler(console)
     try:
-<<<<<<< HEAD
         log.info("URL %s | dictionary %s | ids %s", url, args.dictionary,
                  args.ids if args.ids is not None else "all")
         if pose_estimator is not None:
@@ -766,43 +732,56 @@ def main(argv=None):
                      "" if cam.accepted else " (PROVISIONAL)", cam.image_size[0], cam.image_size[1],
                      pose_estimator.marker_size_m)
             log.info("Pose CSV: %s", pose_logger.path)
+        if ml_enabled:
+            try:
+                # Lazy import: default ArUco-only mode does not load PyTorch.
+                from ml.inference import SUPRAClassifier
+                from ml.video_worker import SUPRAVideoWorker
+
+                classifier = SUPRAClassifier(allow_untrained=args.ml_demo)
+                ml_worker = SUPRAVideoWorker(
+                    reader,
+                    classifier=classifier,
+                    inference_interval=args.ml_interval,
+                )
+                if args.ml_demo:
+                    log.warning("ML DEMO MODE: model is untrained; no valid class predictions will be shown.")
+                else:
+                    log.info("Trained ML classification enabled.")
+            except Exception as exc:
+                # ML is optional: a missing checkpoint or ML initialization error
+                # must not prevent the ArUco camera pipeline from running.
+                log.error("ML initialization failed; continuing with ArUco only: %s", exc)
+                ml_worker = None
         reader.start()
+        if ml_worker is not None:
+            ml_worker.start()
         run_live(reader, detector, stats, cv2, args.preview_width, args.seconds,
                  display=not args.no_display, pose_estimator=pose_estimator,
-                 pose_logger=pose_logger)
+                 pose_logger=pose_logger, ml_worker=ml_worker)
     except KeyboardInterrupt:
         log.info("Interrupted with Ctrl+C")
     finally:
         # Nested so that a failure in one step cannot skip the others; any error
         # raised before this point still propagates after cleanup.
         try:
-            if pose_logger is not None:
-                pose_logger.close()          # flushed per frame; close() is idempotent
+            if ml_worker is not None:
+                ml_worker.stop()
         finally:
-=======
-        if ml_worker is not None:
-            ml_worker.start()
-        run_live(reader, detector, stats, cv2, args.preview_width, args.seconds,
-                 display=not args.no_display, pose_estimator=pose_estimator,
-                 ml_worker=ml_worker)
-    except KeyboardInterrupt:
-        log.info("Interrupted with Ctrl+C")
-    finally:
-        if ml_worker is not None:
-            ml_worker.stop()
-        reader.stop()
-        if cv2 is not None:
->>>>>>> 2d8585c (Integrate asynchronous solar panel ML classification with ArUco pipeline)
             try:
-                reader.stop()                # safe if start() failed: no thread, no response
-                if cv2 is not None:
-                    try:
-                        cv2.destroyAllWindows()
-                    except Exception:
-                        pass
-                rstats = reader.stats()
+                if pose_logger is not None:
+                    pose_logger.close()          # flushed per frame; close() is idempotent
             finally:
-                root.removeHandler(console)
+                try:
+                    reader.stop()                # safe if start() failed: no thread, no response
+                    if cv2 is not None:
+                        try:
+                            cv2.destroyAllWindows()
+                        except Exception:
+                            pass
+                    rstats = reader.stats()
+                finally:
+                    root.removeHandler(console)
 
     s = stats.summary()
     print()

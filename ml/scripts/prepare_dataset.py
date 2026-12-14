@@ -21,7 +21,8 @@ OUTPUT_ROOT = Path(
     r"D:\SUPRA_DATASET\supra_camera\processed"
 )
 
-CLASSES = ["clean", "dusty", "damaged"]
+# Alphabetical order matching torchvision.datasets.ImageFolder
+CLASSES = ["clean", "damaged", "dusty"]
 
 SPLITS = ["train", "validation", "test"]
 

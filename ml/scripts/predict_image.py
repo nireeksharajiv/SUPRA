@@ -1,11 +1,18 @@
 
 from pathlib import Path
 import argparse
+import sys
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 import torch
 import torch.nn as nn
 from torchvision import models, transforms
 from PIL import Image
+
+from ml.inference import CLASS_NAMES, resolve_checkpoint_classes
 
 
 # ==================================================
@@ -23,12 +30,6 @@ CONFIDENCE_THRESHOLD = 0.70
 DEVICE = torch.device(
     "cuda" if torch.cuda.is_available() else "cpu"
 )
-
-CLASS_NAMES = [
-    "clean",
-    "dusty",
-    "damaged"
-]
 
 
 # ==================================================
@@ -62,12 +63,10 @@ def load_model():
         weights_only=True
     )
 
-    classes = checkpoint["classes"]
-
-    if classes != CLASS_NAMES:
-        raise ValueError(
-            f"Unexpected model classes: {classes}"
-        )
+    classes, _ = resolve_checkpoint_classes(
+        checkpoint,
+        expected_classes=CLASS_NAMES
+    )
 
     model = models.mobilenet_v3_small(
         weights=None
