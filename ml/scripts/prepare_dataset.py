@@ -5,21 +5,24 @@ import hashlib
 import random
 import shutil
 import csv
+import sys
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 import cv2
+
+from ml.config import get_paths
 
 
 # ==================================================
 # CONFIGURATION
 # ==================================================
 
-RAW_ROOT = Path(
-    r"D:\SUPRA_DATASET\supra_camera\raw"
-)
-
-OUTPUT_ROOT = Path(
-    r"D:\SUPRA_DATASET\supra_camera\processed"
-)
+_INITIAL_PATHS = get_paths()
+RAW_ROOT = _INITIAL_PATHS.raw_camera_dir
+OUTPUT_ROOT = _INITIAL_PATHS.processed_dir
 
 # Alphabetical order matching torchvision.datasets.ImageFolder
 CLASSES = ["clean", "damaged", "dusty"]

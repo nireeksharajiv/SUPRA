@@ -1,24 +1,31 @@
 
 import random
 from pathlib import Path
+import sys
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 import cv2
 
-ROOT = Path(r"D:\SUPRA_DATASET\public\solnet\extracted")
+from ml.config import get_paths
+
+_INITIAL_PATHS = get_paths()
+ROOT = _INITIAL_PATHS.solnet_root
 
 CLASSES = {
     "clean": ROOT / "clean" / "clean",
     "dirty": ROOT / "dirty" / "dirty",
 }
 
-OUTPUT = Path(r"D:\SUPRA_DATASET\public\solnet\inspection")
-OUTPUT.mkdir(parents=True, exist_ok=True)
+OUTPUT = _INITIAL_PATHS.solnet_inspection_dir
 
 SAMPLES_PER_CLASS = 12
 THUMBNAIL_SIZE = (320, 240)
 
 
-def create_contact_sheet(class_name, folder):
+def create_contact_sheet(class_name, folder, output_dir=OUTPUT):
     images = list(folder.glob("*.jpg"))
 
     if not images:
@@ -67,12 +74,33 @@ def create_contact_sheet(class_name, folder):
     if rows:
         sheet = cv2.vconcat(rows)
 
-        output_file = OUTPUT / f"{class_name}_contact_sheet.jpg"
+        output_file = Path(output_dir) / f"{class_name}_contact_sheet.jpg"
 
         cv2.imwrite(str(output_file), sheet)
 
         print(f"Created: {output_file}")
 
 
-for class_name, folder in CLASSES.items():
-    create_contact_sheet(class_name, folder)
+def main():
+    paths = get_paths()
+    root = (
+        Path(ROOT)
+        if Path(ROOT) != _INITIAL_PATHS.solnet_root
+        else paths.solnet_root
+    )
+    output_dir = (
+        Path(OUTPUT)
+        if Path(OUTPUT) != _INITIAL_PATHS.solnet_inspection_dir
+        else paths.solnet_inspection_dir
+    )
+    output_dir.mkdir(parents=True, exist_ok=True)
+    classes = {
+        "clean": root / "clean" / "clean",
+        "dirty": root / "dirty" / "dirty",
+    }
+    for class_name, folder in classes.items():
+        create_contact_sheet(class_name, folder, output_dir=output_dir)
+
+
+if __name__ == "__main__":
+    main()

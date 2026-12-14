@@ -1,11 +1,18 @@
 
-import cv2
 from pathlib import Path
+import sys
 
-from ml.inference import SUPRAClassifier
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+import cv2
+
+from ml.config import get_paths
+from ml.inference import CLASS_NAMES, SUPRAClassifier
 
 
-IMAGE_DIR = Path(r"D:\SUPRA_DATASET\demo_samples")
+IMAGE_DIR = get_paths().demo_samples_dir
 
 # Explicitly enable untrained demo mode
 classifier = SUPRAClassifier(
@@ -16,7 +23,7 @@ print("\n===================================")
 print("SUPRA FRAME INFERENCE TEST")
 print("===================================")
 
-for name in ["clean", "dusty", "damaged"]:
+for name in CLASS_NAMES:
 
     image_path = IMAGE_DIR / f"{name}.jpg"
 

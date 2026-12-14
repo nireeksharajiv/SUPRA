@@ -1,6 +1,11 @@
 
 from pathlib import Path
+import sys
 import time
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 import cv2
 import numpy as np
@@ -8,14 +13,15 @@ import torch
 import torch.nn as nn
 from torchvision import models, transforms
 
+from ml.config import get_model_path
+
 
 # ==================================================
 # CONFIGURATION
 # ==================================================
 
-MODEL_PATH = Path(
-    r"D:\SUPRA_DATASET\supra_camera\models\supra_mobilenetv3_best.pth"
-)
+_INITIAL_MODEL_PATH = get_model_path()
+MODEL_PATH = _INITIAL_MODEL_PATH
 
 # Alphabetical order matching torchvision.datasets.ImageFolder
 CLASS_NAMES = ["clean", "damaged", "dusty"]
@@ -107,11 +113,16 @@ class SUPRAClassifier:
 
     def __init__(
         self,
-        model_path=MODEL_PATH,
+        model_path=None,
         allow_untrained=False
     ):
 
-        self.model_path = Path(model_path)
+        if model_path is not None:
+            self.model_path = Path(model_path)
+        elif Path(MODEL_PATH) != _INITIAL_MODEL_PATH:
+            self.model_path = Path(MODEL_PATH)
+        else:
+            self.model_path = get_model_path()
         self.allow_untrained = allow_untrained
 
         self.device = DEVICE

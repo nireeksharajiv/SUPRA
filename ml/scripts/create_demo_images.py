@@ -1,15 +1,23 @@
 
 from pathlib import Path
-from PIL import Image, ImageDraw
 import random
+import sys
 
-OUTPUT = Path(r"D:\SUPRA_DATASET\demo_samples")
-OUTPUT.mkdir(parents=True, exist_ok=True)
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from PIL import Image, ImageDraw
+
+from ml.config import get_paths
+
+_INITIAL_PATHS = get_paths()
+OUTPUT = _INITIAL_PATHS.demo_samples_dir
 
 WIDTH, HEIGHT = 640, 480
 
 
-def create_panel(condition):
+def create_panel(condition, output_dir=OUTPUT):
     image = Image.new("RGB", (WIDTH, HEIGHT), "#d9e2e8")
     draw = ImageDraw.Draw(image)
 
@@ -60,12 +68,24 @@ def create_panel(condition):
             width=4
         )
 
-    image.save(OUTPUT / f"{condition}.jpg", quality=95)
+    image.save(Path(output_dir) / f"{condition}.jpg", quality=95)
 
 
-for condition in ["clean", "dusty", "damaged"]:
-    create_panel(condition)
+def main():
+    output_dir = (
+        Path(OUTPUT)
+        if Path(OUTPUT) != _INITIAL_PATHS.demo_samples_dir
+        else get_paths().demo_samples_dir
+    )
+    output_dir.mkdir(parents=True, exist_ok=True)
 
-print("Demo images created successfully:")
-for path in OUTPUT.glob("*.jpg"):
-    print(path)
+    for condition in ["clean", "dusty", "damaged"]:
+        create_panel(condition, output_dir=output_dir)
+
+    print("Demo images created successfully:")
+    for path in output_dir.glob("*.jpg"):
+        print(path)
+
+
+if __name__ == "__main__":
+    main()

@@ -15,6 +15,7 @@ from torch.utils.data import DataLoader
 from torchvision import datasets, transforms, models
 from torchvision.models import MobileNet_V3_Small_Weights
 
+from ml.config import get_paths
 from ml.inference import CLASS_NAMES as CLASSES
 
 
@@ -22,16 +23,14 @@ from ml.inference import CLASS_NAMES as CLASSES
 # CONFIGURATION
 # ==================================================
 
-DATA_ROOT = Path(
-    r"D:\SUPRA_DATASET\supra_camera\processed"
-)
+_INITIAL_PATHS = get_paths()
 
-MODEL_DIR = Path(
-    r"D:\SUPRA_DATASET\supra_camera\models"
-)
+DATA_ROOT = _INITIAL_PATHS.processed_dir
 
-MODEL_PATH = MODEL_DIR / "supra_mobilenetv3_best.pth"
-INFO_PATH = MODEL_DIR / "model_info.json"
+MODEL_DIR = _INITIAL_PATHS.models_dir
+
+MODEL_PATH = _INITIAL_PATHS.model_path
+INFO_PATH = _INITIAL_PATHS.model_info_path
 
 IMAGE_SIZE = 224
 BATCH_SIZE = 16

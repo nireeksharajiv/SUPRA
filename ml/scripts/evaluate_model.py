@@ -21,6 +21,7 @@ from sklearn.metrics import (
 
 import matplotlib.pyplot as plt
 
+from ml.config import get_paths
 from ml.inference import CLASS_NAMES, resolve_checkpoint_classes
 
 
@@ -28,17 +29,13 @@ from ml.inference import CLASS_NAMES, resolve_checkpoint_classes
 # CONFIGURATION
 # ==================================================
 
-DATA_ROOT = Path(
-    r"D:\SUPRA_DATASET\supra_camera\processed"
-)
+_INITIAL_PATHS = get_paths()
 
-MODEL_PATH = Path(
-    r"D:\SUPRA_DATASET\supra_camera\models\supra_mobilenetv3_best.pth"
-)
+DATA_ROOT = _INITIAL_PATHS.processed_dir
 
-RESULTS_DIR = Path(
-    r"D:\SUPRA_DATASET\supra_camera\evaluation"
-)
+MODEL_PATH = _INITIAL_PATHS.model_path
+
+RESULTS_DIR = _INITIAL_PATHS.evaluation_dir
 
 IMAGE_SIZE = 224
 BATCH_SIZE = 16

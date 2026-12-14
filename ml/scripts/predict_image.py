@@ -12,6 +12,7 @@ import torch.nn as nn
 from torchvision import models, transforms
 from PIL import Image
 
+from ml.config import get_model_path
 from ml.inference import CLASS_NAMES, resolve_checkpoint_classes
 
 
@@ -19,9 +20,8 @@ from ml.inference import CLASS_NAMES, resolve_checkpoint_classes
 # CONFIGURATION
 # ==================================================
 
-MODEL_PATH = Path(
-    r"D:\SUPRA_DATASET\supra_camera\models\supra_mobilenetv3_best.pth"
-)
+_INITIAL_MODEL_PATH = get_model_path()
+MODEL_PATH = _INITIAL_MODEL_PATH
 
 IMAGE_SIZE = 224
 
@@ -50,15 +50,22 @@ transform = transforms.Compose([
 # LOAD MODEL
 # ==================================================
 
-def load_model():
+def _active_model_path():
+    if Path(MODEL_PATH) != _INITIAL_MODEL_PATH:
+        return Path(MODEL_PATH)
+    return get_model_path()
 
-    if not MODEL_PATH.exists():
+
+def load_model():
+    model_path = _active_model_path()
+
+    if not model_path.exists():
         raise FileNotFoundError(
-            f"Trained model not found: {MODEL_PATH}"
+            f"Trained model not found: {model_path}"
         )
 
     checkpoint = torch.load(
-        MODEL_PATH,
+        model_path,
         map_location=DEVICE,
         weights_only=True
     )

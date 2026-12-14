@@ -1,16 +1,23 @@
 
 from pathlib import Path
+import sys
 import time
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 import torch
 import torch.nn as nn
 from PIL import Image
 from torchvision import models, transforms
 
+from ml.config import get_paths
+from ml.inference import CLASS_NAMES as CLASSES
+
 
 # Configuration
-IMAGE_DIR = Path(r"D:\SUPRA_DATASET\demo_samples")
-CLASSES = ["clean", "dusty", "damaged"]
+IMAGE_DIR = get_paths().demo_samples_dir
 IMAGE_SIZE = 224
 
 DEVICE = torch.device(
