@@ -31,6 +31,7 @@ def _clean_env(**updates):
     env = dict(os.environ)
     env.pop("SUPRA_DATA_ROOT", None)
     env.pop("SUPRA_MODEL_PATH", None)
+    env.pop("SUPRA_SOLNET_BINARY_MODEL_PATH", None)
     for k, v in updates.items():
         if v is not None:
             env[k] = v
@@ -50,6 +51,50 @@ class DatasetConfigTests(unittest.TestCase):
             self.assertEqual(paths.public_root, base / "raw" / "public")
             self.assertEqual(paths.solnet_root, base / "raw" / "public" / "solnet" / "extracted")
             self.assertEqual(
+                paths.solnet_downloads_dir,
+                base / "downloads" / "solnet" / "extracted",
+            )
+            self.assertEqual(paths.reports_dir, base / "reports")
+            self.assertEqual(
+                paths.solnet_phash_pairs_path,
+                base / "reports" / "solnet_phash_pairs.csv",
+            )
+            self.assertEqual(
+                paths.solnet_duplicate_clusters_path,
+                base / "reports" / "duplicate_clusters.csv",
+            )
+            self.assertEqual(
+                paths.solnet_duplicate_exclusions_path,
+                base / "reports" / "duplicate_exclusions.csv",
+            )
+            self.assertEqual(
+                paths.solnet_duplicate_audit_summary_path,
+                base / "reports" / "duplicate_audit_summary.txt",
+            )
+            self.assertEqual(paths.solnet_processed_dir, base / "processed_solnet")
+            self.assertEqual(paths.solnet_train_dir, base / "processed_solnet" / "train")
+            self.assertEqual(
+                paths.solnet_validation_dir,
+                base / "processed_solnet" / "validation",
+            )
+            self.assertEqual(paths.solnet_test_dir, base / "processed_solnet" / "test")
+            self.assertEqual(
+                paths.solnet_processed_manifest_path,
+                base / "processed_solnet" / "solnet_manifest.csv",
+            )
+            self.assertEqual(
+                paths.solnet_macro_processed_dir,
+                base / "processed_solnet_macro",
+            )
+            self.assertEqual(
+                paths.solnet_macro_train_dir,
+                base / "processed_solnet_macro" / "train",
+            )
+            self.assertEqual(
+                paths.solnet_macro_groupkfold_plan_path,
+                base / "processed_solnet_macro" / "macro_session_groupkfold_plan.csv",
+            )
+            self.assertEqual(
                 paths.solarfcd_root,
                 base / "raw" / "public" / "solarfcd" / "extracted" / "SolarFCD-Final",
             )
@@ -60,6 +105,51 @@ class DatasetConfigTests(unittest.TestCase):
             self.assertEqual(paths.models_dir, base / "models")
             self.assertEqual(paths.model_path, base / "models" / "supra_mobilenetv3_best.pth")
             self.assertEqual(paths.model_info_path, base / "models" / "model_info.json")
+            self.assertEqual(paths.solnet_binary_models_dir, base / "models" / "solnet_binary")
+            self.assertEqual(
+                paths.solnet_binary_model_path,
+                base / "models" / "solnet_binary" / "solnet_binary_mobilenetv3_best.pth",
+            )
+            self.assertEqual(
+                paths.solnet_binary_model_info_path,
+                base / "models" / "solnet_binary" / "model_info.json",
+            )
+            self.assertEqual(
+                paths.solnet_binary_history_path,
+                base / "models" / "solnet_binary" / "training_history.csv",
+            )
+            self.assertEqual(
+                paths.solnet_binary_groupkfold_models_dir,
+                base / "models" / "solnet_binary" / "groupkfold",
+            )
+            self.assertEqual(
+                paths.solnet_binary_e1_groupkfold_models_dir,
+                base / "models" / "solnet_binary" / "e1_orientation_groupkfold",
+            )
+            self.assertEqual(
+                paths.solnet_binary_evaluation_dir,
+                base / "evaluation" / "solnet_binary",
+            )
+            self.assertEqual(
+                paths.solnet_binary_holdout_eval_dir,
+                base / "evaluation" / "solnet_binary" / "holdout",
+            )
+            self.assertEqual(
+                paths.solnet_binary_groupkfold_eval_dir,
+                base / "evaluation" / "solnet_binary" / "groupkfold",
+            )
+            self.assertEqual(
+                paths.solnet_binary_e1_groupkfold_eval_dir,
+                base / "evaluation" / "solnet_binary" / "e1_orientation_groupkfold",
+            )
+            self.assertEqual(
+                paths.solnet_binary_e2a_groupkfold_models_dir,
+                base / "models" / "solnet_binary" / "e2a_lighting_colour_groupkfold",
+            )
+            self.assertEqual(
+                paths.solnet_binary_e2a_groupkfold_eval_dir,
+                base / "evaluation" / "solnet_binary" / "e2a_lighting_colour_groupkfold",
+            )
             self.assertEqual(paths.demo_samples_dir, base / "demo_samples")
             self.assertEqual(paths.inspection_dir, base / "inspection")
             self.assertEqual(paths.solnet_inspection_dir, base / "inspection" / "solnet")
@@ -74,6 +164,31 @@ class DatasetConfigTests(unittest.TestCase):
                 paths = ml_config.get_paths()
                 self.assertEqual(paths.data_root, custom_root)
                 self.assertEqual(paths.raw_camera_dir, custom_root / "raw" / "supra_camera")
+                self.assertEqual(
+                    paths.solnet_downloads_dir,
+                    custom_root / "downloads" / "solnet" / "extracted",
+                )
+                self.assertEqual(paths.reports_dir, custom_root / "reports")
+                self.assertEqual(
+                    paths.solnet_phash_pairs_path,
+                    custom_root / "reports" / "solnet_phash_pairs.csv",
+                )
+                self.assertEqual(
+                    paths.solnet_processed_dir,
+                    custom_root / "processed_solnet",
+                )
+                self.assertEqual(
+                    paths.solnet_train_dir,
+                    custom_root / "processed_solnet" / "train",
+                )
+                self.assertEqual(
+                    paths.solnet_macro_processed_dir,
+                    custom_root / "processed_solnet_macro",
+                )
+                self.assertEqual(
+                    paths.solnet_macro_test_dir,
+                    custom_root / "processed_solnet_macro" / "test",
+                )
                 self.assertEqual(paths.train_dir, custom_root / "processed" / "train")
                 self.assertEqual(paths.validation_dir, custom_root / "processed" / "validation")
                 self.assertEqual(paths.test_dir, custom_root / "processed" / "test")
@@ -83,7 +198,58 @@ class DatasetConfigTests(unittest.TestCase):
                     paths.model_path,
                     custom_root / "models" / "supra_mobilenetv3_best.pth",
                 )
+                self.assertEqual(
+                    paths.solnet_binary_model_path,
+                    custom_root / "models" / "solnet_binary" / "solnet_binary_mobilenetv3_best.pth",
+                )
+                self.assertEqual(
+                    paths.solnet_binary_holdout_eval_dir,
+                    custom_root / "evaluation" / "solnet_binary" / "holdout",
+                )
+                self.assertEqual(
+                    paths.solnet_binary_groupkfold_eval_dir,
+                    custom_root / "evaluation" / "solnet_binary" / "groupkfold",
+                )
+                self.assertEqual(
+                    paths.solnet_binary_e1_groupkfold_models_dir,
+                    custom_root / "models" / "solnet_binary" / "e1_orientation_groupkfold",
+                )
+                self.assertEqual(
+                    paths.solnet_binary_e1_groupkfold_eval_dir,
+                    custom_root / "evaluation" / "solnet_binary" / "e1_orientation_groupkfold",
+                )
+                self.assertEqual(
+                    paths.solnet_binary_e2a_groupkfold_models_dir,
+                    custom_root / "models" / "solnet_binary" / "e2a_lighting_colour_groupkfold",
+                )
+                self.assertEqual(
+                    paths.solnet_binary_e2a_groupkfold_eval_dir,
+                    custom_root / "evaluation" / "solnet_binary" / "e2a_lighting_colour_groupkfold",
+                )
                 self.assertFalse(custom_root.exists())
+
+    def test_supra_solnet_binary_model_path_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            custom_root = Path(tmp) / "custom_supra"
+            custom_bin_ckpt = Path(tmp) / "binary_ckpt" / "solnet_bin.pth"
+            with _clean_env(
+                SUPRA_DATA_ROOT=str(custom_root),
+                SUPRA_SOLNET_BINARY_MODEL_PATH=str(custom_bin_ckpt),
+            ):
+                paths = ml_config.get_paths()
+                self.assertEqual(
+                    paths.model_path,
+                    custom_root / "models" / "supra_mobilenetv3_best.pth",
+                )
+                self.assertEqual(paths.solnet_binary_model_path, custom_bin_ckpt)
+                self.assertEqual(
+                    paths.solnet_binary_model_info_path,
+                    custom_bin_ckpt.parent / "model_info.json",
+                )
+                self.assertEqual(
+                    paths.solnet_binary_history_path,
+                    custom_bin_ckpt.parent / "training_history.csv",
+                )
 
     def test_supra_model_path_override(self):
         with tempfile.TemporaryDirectory() as tmp:

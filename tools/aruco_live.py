@@ -489,8 +489,33 @@ def draw_overlay(canvas, lines, cv2):
     return canvas
 
 
+def ml_binary_overlay(result, displayed_seq, interval_s):
+    """Overlay text + BGR colour for a SolNet binary (clean/dirty) ML result.
+    Binary soiling only - never phrased as crack/damage or three-class output."""
+    pred = result["prediction"]
+    seq = result["frame_seq"]
+    behind = max(0, (displayed_seq or seq) - seq)
+    age = result.get("result_age_s")
+    stale = age is not None and age > max(3.0, 3.0 * (interval_s or 0.0))
+    timing = (f"frame {seq} ({behind} behind) | age {age:.2f} s | {pred['inference_time_ms']:.1f} ms"
+              if age is not None else f"frame {seq} | {pred['inference_time_ms']:.1f} ms")
+    p_dirty = f"P(dirty) {pred['dirty_probability']:.1f}%"
+    if pred.get("status") == "classified":
+        text = f"ML binary [exp]: {pred['predicted_class'].upper()} {pred['confidence']:.1f}% | {p_dirty} | {timing}"
+        colour = (0, 140, 255) if pred["predicted_class"] == "dirty" else (0, 255, 0)
+    else:
+        text = (f"ML binary [exp]: UNCERTAIN (leans {pred['raw_prediction']} {pred['confidence']:.1f}%) "
+                f"| {p_dirty} | {timing}")
+        colour = (0, 200, 255)
+    if stale:
+        text += " | STALE"
+        colour = (0, 0, 255)
+    return text, colour
+
+
 def run_live(reader, detector, stats, cv2=None, preview_width=960, seconds=0.0,
-             display=True, pose_estimator=None, pose_logger=None, ml_worker=None):
+             display=True, pose_estimator=None, pose_logger=None, ml_worker=None,
+             ml_unavailable_reason=None):
     """Main loop. Stops on Q/Esc, window close, or after `seconds` (> 0).
     Only the newest frame is fetched (get_latest), so the loop never falls
     behind: frames that arrive while it is busy are counted as skipped.
@@ -557,8 +582,16 @@ def run_live(reader, detector, stats, cv2=None, preview_width=960, seconds=0.0,
             if last_packet is None:
                 lines.append(("Waiting for the stream...", (0, 255, 255)))
 
+            if ml_worker is None and ml_unavailable_reason:
+                lines.append((f"ML UNAVAILABLE: {ml_unavailable_reason[:90]}", (0, 0, 255)))
             if ml_worker is not None:
-                if latest_ml_result is not None:
+                if (latest_ml_result is not None
+                        and latest_ml_result["prediction"].get("model_type") == "solnet_binary"):
+                    ml_text, ml_colour = ml_binary_overlay(
+                        latest_ml_result, last_seq, getattr(ml_worker, "inference_interval", None))
+                    if latest_ml_error:
+                        ml_text += " | last error: " + latest_ml_error[:40]
+                elif latest_ml_result is not None:
                     pred = latest_ml_result["prediction"]
                     seq = latest_ml_result["frame_seq"]
                     status = pred.get("status")
@@ -647,12 +680,25 @@ def main(argv=None):
                           help="enable trained solar-panel ML classification")
     ml_group.add_argument("--ml-demo", action="store_true",
                           help="run explicitly untrained ML demo; outputs are NOT classifications")
+    ml_group.add_argument("--ml-binary", action="store_true",
+                          help="EXPERIMENTAL binary SolNet E2A classifier (clean vs dirty soiling only; "
+                               "no crack/damage detection)")
     p.add_argument("--ml-interval", type=float, default=1.0,
                    help="minimum interval between ML inferences in seconds (default: 1.0)")
+    p.add_argument("--ml-model", metavar="PTH",
+                   help="binary checkpoint for --ml-binary (default: SUPRA_SOLNET_BINARY_MODEL_PATH "
+                        "or the selected E2A fold checkpoint)")
+    p.add_argument("--ml-threshold", type=float, default=None,
+                   help="--ml-binary confidence threshold in [0.5, 1.0] (default 0.70, not calibrated); "
+                        "below it the result is UNCERTAIN")
     args = p.parse_args(argv)
 
     if args.ml_interval < 0:
         p.error("--ml-interval must be >= 0")
+    if (args.ml_model or args.ml_threshold is not None) and not args.ml_binary:
+        p.error("--ml-model and --ml-threshold only apply together with --ml-binary")
+    if args.ml_threshold is not None and not 0.5 <= args.ml_threshold <= 1.0:
+        p.error("--ml-threshold must lie in [0.5, 1.0]")
 
     cfg = load_config(args.config)
     url = args.url or cfg.get("stream_url")
@@ -706,7 +752,8 @@ def main(argv=None):
     stats = LiveStats()
     pose_logger = None
     ml_worker = None
-    ml_enabled = args.ml or args.ml_demo
+    ml_unavailable_reason = None
+    ml_enabled = args.ml or args.ml_demo or args.ml_binary
     if pose_estimator is not None:
         csv_path = args.pose_csv or default_pose_csv_path()
         try:
@@ -735,10 +782,21 @@ def main(argv=None):
         if ml_enabled:
             try:
                 # Lazy import: default ArUco-only mode does not load PyTorch.
-                from ml.inference import SUPRAClassifier
                 from ml.video_worker import SUPRAVideoWorker
 
-                classifier = SUPRAClassifier(allow_untrained=args.ml_demo)
+                if args.ml_binary:
+                    from ml.inference import SOLNET_BINARY_CONFIDENCE_THRESHOLD, SolNetBinaryClassifier
+
+                    classifier = SolNetBinaryClassifier(
+                        model_path=args.ml_model,
+                        confidence_threshold=(args.ml_threshold if args.ml_threshold is not None
+                                              else SOLNET_BINARY_CONFIDENCE_THRESHOLD),
+                    )
+                    classifier.warmup()
+                else:
+                    from ml.inference import SUPRAClassifier
+
+                    classifier = SUPRAClassifier(allow_untrained=args.ml_demo)
                 ml_worker = SUPRAVideoWorker(
                     reader,
                     classifier=classifier,
@@ -746,19 +804,25 @@ def main(argv=None):
                 )
                 if args.ml_demo:
                     log.warning("ML DEMO MODE: model is untrained; no valid class predictions will be shown.")
+                elif args.ml_binary:
+                    log.warning("EXPERIMENTAL binary ML enabled (clean vs dirty soiling only; "
+                                "not crack/damage detection): %s", classifier.describe())
                 else:
                     log.info("Trained ML classification enabled.")
             except Exception as exc:
                 # ML is optional: a missing checkpoint or ML initialization error
-                # must not prevent the ArUco camera pipeline from running.
+                # must not prevent the ArUco camera pipeline from running. The
+                # reason is shown in the preview, never replaced by an untrained model.
                 log.error("ML initialization failed; continuing with ArUco only: %s", exc)
                 ml_worker = None
+                ml_unavailable_reason = f"{type(exc).__name__}: {exc}"
         reader.start()
         if ml_worker is not None:
             ml_worker.start()
         run_live(reader, detector, stats, cv2, args.preview_width, args.seconds,
                  display=not args.no_display, pose_estimator=pose_estimator,
-                 pose_logger=pose_logger, ml_worker=ml_worker)
+                 pose_logger=pose_logger, ml_worker=ml_worker,
+                 ml_unavailable_reason=ml_unavailable_reason)
     except KeyboardInterrupt:
         log.info("Interrupted with Ctrl+C")
     finally:
@@ -802,7 +866,16 @@ def main(argv=None):
             print(f"ML: no completed inference. Last error: {ml_status.get('last_error')}")
         else:
             pred = ml_result["prediction"]
-            if pred["status"] == "untrained_demo":
+            if pred.get("model_type") == "solnet_binary":
+                leaning = (f"{pred['predicted_class']} ({pred['confidence']:.1f}%)"
+                           if pred["status"] == "classified"
+                           else f"uncertain, leans {pred['raw_prediction']} ({pred['confidence']:.1f}%)")
+                print(f"ML binary [experimental, clean/dirty only]: {leaning}, P(dirty) "
+                      f"{pred['dirty_probability']:.1f}% on frame {ml_result['frame_seq']}; "
+                      f"{ml_status.get('inferences_completed')} inferences, "
+                      f"{ml_status.get('inference_errors')} errors, "
+                      f"arrival->result {ml_result['arrival_to_result_ms']:.1f} ms.")
+            elif pred["status"] == "untrained_demo":
                 print(f"ML DEMO (UNTRAINED): inference ran on frame {ml_result['frame_seq']}; "
                       "no valid classification produced.")
             elif pred["status"] == "classified":
@@ -813,6 +886,8 @@ def main(argv=None):
                       f"on frame {ml_result['frame_seq']}.")
         if ml_status.get("last_error"):
             print(f"ML last error: {ml_status['last_error']}")
+    elif ml_unavailable_reason:
+        print(f"ML UNAVAILABLE (ran ArUco only): {ml_unavailable_reason}")
 
     if pose_estimator is not None:
         ps = s["pose"] or {}
