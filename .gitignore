@@ -31,3 +31,11 @@ Thumbs.db
 /ml/results/
 /ml/weights/
 /ml/.venv/
+# Local IMU calibration and validation data
+data/calibration/imu/
+data/calibration/sessions/
+data/validation/imu/
+
+# Local backup files
+*.bak
+*.pre_consolidation.bak
