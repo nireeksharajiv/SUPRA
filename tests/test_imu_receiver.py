@@ -12,6 +12,7 @@ from pathlib import Path
 
 from websockets.asyncio.client import connect
 from websockets.asyncio.server import serve
+from supra_core.telemetry.imu_service import IMUTelemetryService
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _spec = importlib.util.spec_from_file_location(
@@ -151,7 +152,9 @@ class TestImuReceiverCsvAndWebsocket(unittest.TestCase):
                     writer.writeheader()
 
                     async with serve(
-                        lambda ws: IR.handle_client(ws, f, writer),
+                        lambda ws: IR.handle_client(
+                            ws, f, writer, IMUTelemetryService()
+                        ),
                         "127.0.0.1",
                         0,
                     ) as server:
@@ -162,7 +165,8 @@ class TestImuReceiverCsvAndWebsocket(unittest.TestCase):
                             # Valid uncalibrated packet
                             await ws.send(json.dumps(_sample_packet(include_bias=True, seq=1)))
                             # Valid legacy 3-value packet
-                            await ws.send(json.dumps(_sample_packet(include_bias=False, seq=2)))
+                            # A sequence gap is accepted and remains visible in CSV.
+                            await ws.send(json.dumps(_sample_packet(include_bias=False, seq=3)))
                         await asyncio.sleep(0.05)
 
                 with csv_path.open("r", newline="", encoding="utf-8") as f:
@@ -170,6 +174,37 @@ class TestImuReceiverCsvAndWebsocket(unittest.TestCase):
                 self.assertEqual(len(rows), 2)
                 self.assertEqual(rows[0]["mag_bias_x"], "1.25")
                 self.assertEqual(rows[1]["mag_bias_x"], "")
+                self.assertEqual([row["packet_sequence"] for row in rows], ["1", "3"])
+
+        asyncio.run(run_flow())
+
+    def test_telemetry_failure_does_not_write_packet_to_csv(self):
+        class BrokenTelemetry:
+            def mark_connected(self):
+                return True
+
+            def mark_disconnected(self):
+                pass
+
+            def update(self, _data):
+                raise ValueError("calibration unavailable")
+
+        async def run_flow():
+            with tempfile.TemporaryDirectory() as tmpdir:
+                csv_path = Path(tmpdir) / "failure.csv"
+                with csv_path.open("w", newline="", encoding="utf-8") as f:
+                    writer = csv.DictWriter(f, fieldnames=IR.CSV_COLUMNS)
+                    writer.writeheader()
+                    async with serve(
+                        lambda ws: IR.handle_client(ws, f, writer, BrokenTelemetry()),
+                        "127.0.0.1", 0,
+                    ) as server:
+                        port = server.sockets[0].getsockname()[1]
+                        async with connect(f"ws://127.0.0.1:{port}") as ws:
+                            await ws.send(json.dumps(_sample_packet()))
+                        await asyncio.sleep(0.02)
+                with csv_path.open("r", newline="", encoding="utf-8") as f:
+                    self.assertEqual(list(csv.DictReader(f)), [])
 
         asyncio.run(run_flow())
 

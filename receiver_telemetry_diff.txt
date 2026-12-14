@@ -1,0 +1,58 @@
+﻿diff --git a/tools/imu_receiver.py b/tools/imu_receiver.py
+index 4f04e79..4d0d6ae 100644
+--- a/tools/imu_receiver.py
++++ b/tools/imu_receiver.py
+@@ -10,6 +10,8 @@ from pathlib import Path
+ from websockets.asyncio.server import serve
+ from websockets.exceptions import ConnectionClosed
+ 
++from supra_core.telemetry.imu_service import IMUTelemetryService
++
+ HOST = "0.0.0.0"
+ PORT = 8765
+ 
+@@ -178,9 +180,10 @@ def write_csv_row(writer, csv_file, data):
+     csv_file.flush()
+ 
+ 
+-async def handle_client(websocket, csv_file, writer):
++async def handle_client(websocket, csv_file, writer, telemetry_service):
+     remote = websocket.remote_address
+     logging.info("Phone connected: %s", remote)
++    telemetry_service.mark_connected()
+ 
+     # First packet establishes the baseline for this connection.
+     last_sequence = None
+@@ -219,6 +222,7 @@ async def handle_client(websocket, csv_file, writer):
+                     last_sequence = sequence
+ 
+                 write_csv_row(writer, csv_file, data)
++                telemetry_service.update(data)
+ 
+                 acc = data["accelerometer"]["values"]
+                 gyro = data["gyroscope"]["values"]
+@@ -253,19 +257,23 @@ async def handle_client(websocket, csv_file, writer):
+ 
+     except ConnectionClosed:
+         logging.info("Phone disconnected: %s", remote)
++    finally:
++        telemetry_service.mark_disconnected()
+ 
+ 
+ async def main():
+     logging.info("Starting SUPRA IMU receiver...")
+ 
+     csv_file, writer = create_csv_logger()
++    telemetry_service = IMUTelemetryService()
+ 
+     try:
+         async with serve(
+             lambda websocket: handle_client(
+                 websocket,
+                 csv_file,
+-                writer
++                writer,
++                telemetry_service
+             ),
+             HOST,
+             PORT,

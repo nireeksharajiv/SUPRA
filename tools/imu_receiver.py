@@ -10,6 +10,11 @@ from pathlib import Path
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from supra_core.telemetry.imu_service import IMUTelemetryService
+
 HOST = "0.0.0.0"
 PORT = 8765
 
@@ -178,8 +183,12 @@ def write_csv_row(writer, csv_file, data):
     csv_file.flush()
 
 
-async def handle_client(websocket, csv_file, writer):
+async def handle_client(websocket, csv_file, writer, telemetry_service):
     remote = websocket.remote_address
+    if not telemetry_service.mark_connected():
+        logging.warning("Rejecting concurrent IMU client: %s", remote)
+        await websocket.close(code=1013, reason="IMU receiver already has a client")
+        return
     logging.info("Phone connected: %s", remote)
 
     # First packet establishes the baseline for this connection.
@@ -218,6 +227,9 @@ async def handle_client(websocket, csv_file, writer):
                 else:
                     last_sequence = sequence
 
+                # Build and commit telemetry before CSV output. All packet-derived
+                # fields are validated first, so malformed packets reach neither sink.
+                telemetry_service.update(data)
                 write_csv_row(writer, csv_file, data)
 
                 acc = data["accelerometer"]["values"]
@@ -253,11 +265,12 @@ async def handle_client(websocket, csv_file, writer):
 
     except ConnectionClosed:
         logging.info("Phone disconnected: %s", remote)
+    finally:
+        telemetry_service.mark_disconnected()
 
 
-async def main():
-    logging.info("Starting SUPRA IMU receiver...")
-
+async def serve_receiver(telemetry_service, host=HOST, port=PORT, stop_event=None):
+    """Serve IMU packets using the caller-owned shared telemetry instance."""
     csv_file, writer = create_csv_logger()
 
     try:
@@ -265,26 +278,38 @@ async def main():
             lambda websocket: handle_client(
                 websocket,
                 csv_file,
-                writer
+                writer,
+                telemetry_service
             ),
-            HOST,
-            PORT,
+            host,
+            port,
             max_size=64 * 1024,
             ping_interval=20,
             ping_timeout=20,
-        ):
+        ) as server:
+            bound_port = server.sockets[0].getsockname()[1] if server.sockets else port
             logging.info(
                 "Listening on ws://%s:%d",
-                HOST,
-                PORT
+                host,
+                bound_port
             )
             logging.info("Waiting for phone connection...")
 
-            await asyncio.Future()
+            if stop_event is None:
+                await asyncio.Future()
+            else:
+                await stop_event.wait()
 
     finally:
         csv_file.close()
         logging.info("CSV file closed.")
+
+
+async def main(telemetry_service=None):
+    """Standalone entry point; integrated callers inject their shared service."""
+    logging.info("Starting SUPRA IMU receiver...")
+    service = telemetry_service or IMUTelemetryService()
+    await serve_receiver(service)
 
 
 if __name__ == "__main__":
