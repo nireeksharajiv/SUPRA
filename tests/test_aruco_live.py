@@ -10,12 +10,16 @@ No phone, no printed markers and no calibration are needed:
   * Pose (v2): 1280x720 frames with markers rendered at KNOWN poses, and
     temporary calibration files (PASS, FAIL, broken). These check the
     integration and arithmetic only - not real-world accuracy.
+  * Pose CSV log: written to temporary folders only; main() tests point the
+    default log folder at a temporary folder, so nothing lands in data/logs.
 
 Run from the project folder (PowerShell):
     python -m unittest tests.test_aruco_live -v
 """
 
 import contextlib
+import csv
+import glob
 import importlib.util
 import io
 import json
@@ -26,6 +30,7 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
@@ -666,6 +671,14 @@ class PoseLiveLoopTests(unittest.TestCase):
 
 class PoseMainTests(unittest.TestCase):
 
+    def setUp(self):
+        # main() with --calibration writes a pose CSV: keep it out of data/logs/pose
+        self.log_dir = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.log_dir, ignore_errors=True))
+        patcher = mock.patch.object(AL, "DEFAULT_POSE_LOG_DIR", self.log_dir)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def run_main(self, argv):
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
@@ -717,6 +730,335 @@ class PoseMainTests(unittest.TestCase):
         cam = AP.CameraModel.from_intrinsics_file(path, allow_provisional=True)
         self.assertEqual(cam.image_size, (1280, 720))
         self.assertFalse(cam.accepted)
+
+
+# --------------------------------------------------------------------------
+# Pose CSV log
+# --------------------------------------------------------------------------
+
+def read_csv(path):
+    with open(path, newline="", encoding="utf-8") as f:
+        rows = list(csv.reader(f))
+    return rows[0], [dict(zip(rows[0], r)) for r in rows[1:]]
+
+
+def make_pose(marker_id, t=(0.1, -0.02, 0.5), status=AP.OK, accepted=False, ambiguity=12.5,
+              rms=0.2, emax=0.3):
+    return AP.MarkerPose(marker_id, status, SIDE, np.zeros((4, 2)), accepted,
+                         rvec=None if t is None else np.zeros(3),
+                         tvec_m=None if t is None else np.array(t, float),
+                         rotation_matrix=None if t is None else np.eye(3),
+                         reprojection_rms_px=rms, reprojection_max_px=emax, ambiguity_ratio=ambiguity)
+
+
+class TmpDirTest(unittest.TestCase):
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+
+    def path(self, *parts):
+        return os.path.join(self.tmp, *parts)
+
+
+class PoseCsvLoggerTests(TmpDirTest):
+
+    def test_header_and_valid_pose(self):
+        with AL.PoseCsvLogger(self.path("p.csv")) as lg:
+            lg.log_frame(7, [make_pose(3)], 0.4567, False, 0.0)
+        header, rows = read_csv(self.path("p.csv"))
+        self.assertEqual(header, list(AL.POSE_CSV_COLUMNS))
+        self.assertEqual(header[:13], ["timestamp_utc", "frame_seq", "marker_id", "pose_status",
+                                       "calibration_accepted", "x_m", "y_m", "z_m", "distance_m",
+                                       "reprojection_rms_px", "reprojection_max_px",
+                                       "ambiguity_ratio", "pose_time_ms"])
+        (r,) = rows
+        self.assertEqual(r["timestamp_utc"], "1970-01-01T00:00:00.000000Z")
+        self.assertEqual((r["frame_seq"], r["marker_id"], r["pose_status"]), ("7", "3", "ok"))
+        self.assertEqual(r["calibration_accepted"], "false")
+        self.assertEqual((float(r["x_m"]), float(r["y_m"]), float(r["z_m"])), (0.1, -0.02, 0.5))
+        self.assertAlmostEqual(float(r["distance_m"]), float(np.linalg.norm([0.1, -0.02, 0.5])), places=6)
+        self.assertEqual((r["reprojection_rms_px"], r["reprojection_max_px"]), ("0.2000", "0.3000"))
+        self.assertEqual((r["ambiguity_ratio"], r["pose_time_ms"]), ("12.5000", "0.457"))
+        self.assertEqual((r["detection_index"], r["duplicate_id"]), ("0", "false"))
+        self.assertEqual(lg.rows_written, 1)
+        self.assertEqual(lg.frames_written, 1)
+
+    def test_calibration_accepted_true(self):
+        with AL.PoseCsvLogger(self.path("p.csv")) as lg:
+            lg.log_frame(1, [make_pose(0, accepted=True)], 0.1, True, 0.0)
+        self.assertEqual(read_csv(self.path("p.csv"))[1][0]["calibration_accepted"], "true")
+
+    def test_invalid_poses(self):
+        with AL.PoseCsvLogger(self.path("p.csv")) as lg:
+            lg.log_frame(2, [make_pose(1, status=AP.HIGH_REPROJECTION_ERROR, rms=3.1, emax=4.2,
+                                       ambiguity=None),
+                             make_pose(4, t=None, status=AP.PNP_FAILED, rms=None, emax=None,
+                                       ambiguity=None)], 0.5, False, 0.0)
+        _, (hi, failed) = read_csv(self.path("p.csv"))
+        self.assertEqual(hi["pose_status"], "high_reprojection_error")
+        self.assertEqual(float(hi["z_m"]), 0.5)                       # computed, so written
+        self.assertEqual((hi["reprojection_rms_px"], hi["reprojection_max_px"]), ("3.1000", "4.2000"))
+        self.assertEqual(hi["ambiguity_ratio"], "")                   # not available -> blank
+        self.assertEqual((failed["marker_id"], failed["pose_status"]), ("4", "pnp_failed"))
+        for col in ("x_m", "y_m", "z_m", "distance_m", "reprojection_rms_px",
+                    "reprojection_max_px", "ambiguity_ratio"):
+            self.assertEqual(failed[col], "", col)                    # nothing invented
+        self.assertEqual(failed["pose_time_ms"], "0.500")
+        self.assertEqual([hi["detection_index"], failed["detection_index"]], ["0", "1"])
+
+    def test_no_marker_frame(self):
+        with AL.PoseCsvLogger(self.path("p.csv")) as lg:
+            lg.log_frame(5, [], 0.012, False, 0.0)
+        _, (r,) = read_csv(self.path("p.csv"))
+        self.assertEqual((r["frame_seq"], r["marker_id"], r["pose_status"]), ("5", "", "no_marker"))
+        self.assertEqual(r["pose_time_ms"], "0.012")
+        self.assertEqual(r["calibration_accepted"], "false")
+        for col in AL.POSE_CSV_COLUMNS[5:12] + ("detection_index", "duplicate_id"):
+            self.assertEqual(r[col], "", col)
+
+    def test_image_size_mismatch(self):
+        with AL.PoseCsvLogger(self.path("p.csv")) as lg:
+            lg.log_size_mismatch(9, fake_result([0, 0, 1]), False, 0.0)
+            lg.log_size_mismatch(10, fake_result([]), False, 0.0)
+        _, rows = read_csv(self.path("p.csv"))
+        self.assertEqual([(r["frame_seq"], r["marker_id"]) for r in rows],
+                         [("9", "0"), ("9", "0"), ("9", "1"), ("10", "")])
+        self.assertTrue(all(r["pose_status"] == "image_size_mismatch" for r in rows))
+        self.assertEqual([r["duplicate_id"] for r in rows[:3]], ["true", "true", "false"])
+        self.assertEqual([r["detection_index"] for r in rows], ["0", "1", "2", ""])
+        for r in rows:
+            for col in AL.POSE_CSV_COLUMNS[5:13]:
+                self.assertEqual(r[col], "", col)                     # no pose was computed
+
+    def test_duplicate_ids_keep_their_own_pose(self):
+        with AL.PoseCsvLogger(self.path("p.csv")) as lg:
+            lg.log_frame(1, [make_pose(2, t=(0, 0, 0.4)), make_pose(2, t=(0, 0, 0.9))], 0.3, False, 0.0)
+        _, rows = read_csv(self.path("p.csv"))
+        self.assertEqual([(r["detection_index"], r["z_m"], r["duplicate_id"]) for r in rows],
+                         [("0", "0.400000", "true"), ("1", "0.900000", "true")])
+
+    def test_flush_and_close(self):
+        p = self.path("sub", "deeper", "p.csv")                     # parent folders created
+        lg = AL.PoseCsvLogger(p)
+        self.assertEqual(read_csv(p)[0], list(AL.POSE_CSV_COLUMNS))   # header on disk at once
+        lg.log_frame(1, [make_pose(0)], 0.1, False, 0.0)
+        self.assertEqual(len(read_csv(p)[1]), 1)                       # flushed before close
+        self.assertFalse(lg.closed)
+        lg.close()
+        self.assertTrue(lg.closed)
+        lg.close()                                                     # second close is harmless
+        with self.assertRaises(ValueError):
+            lg.log_frame(2, [], 0.1, False, 0.0)
+
+    def test_closes_on_exception_in_with(self):
+        with self.assertRaises(RuntimeError):
+            with AL.PoseCsvLogger(self.path("p.csv")) as lg:
+                lg.log_frame(1, [], 0.1, False, 0.0)
+                raise RuntimeError("boom")
+        self.assertTrue(lg.closed)
+        self.assertEqual(len(read_csv(self.path("p.csv"))[1]), 1)
+
+    def test_never_overwrites(self):
+        p = self.path("p.csv")
+        with open(p, "w") as f:
+            f.write("keep me\n")
+        with self.assertRaises(FileExistsError):
+            AL.PoseCsvLogger(p)
+        with open(p) as f:
+            self.assertEqual(f.read(), "keep me\n")
+
+    def test_default_path(self):
+        now = datetime(2026, 12, 13, 1, 2, 3)
+        p1 = AL.default_pose_csv_path(self.tmp, now)
+        self.assertEqual(p1, self.path("pose_20261213_010203.csv"))
+        AL.PoseCsvLogger(p1).close()
+        self.assertEqual(AL.default_pose_csv_path(self.tmp, now), self.path("pose_20261213_010203_1.csv"))
+        self.assertTrue(AL.DEFAULT_POSE_LOG_DIR.endswith(os.path.join("data", "logs", "pose")))
+
+
+class PoseCsvLiveLoopTests(TmpDirTest):
+
+    def setUp(self):
+        super().setUp()
+        if not os.environ.get("SUPRA_TEST_LOGS"):
+            logging.getLogger("supra").setLevel(logging.CRITICAL)
+
+    def run_loop(self, frames, est, seconds=1.5):
+        server = MjpegServer(fps=20, frames=frames)
+        reader = StreamReader(server.url, read_timeout=1.0, reconnect_delay=0.1).start()
+        lg = AL.PoseCsvLogger(self.path("live.csv"))
+        try:
+            stats = AL.run_live(reader, ArucoMarkerDetector(), AL.LiveStats(), seconds=seconds,
+                                display=False, pose_estimator=est, pose_logger=lg)
+        finally:
+            lg.close()
+            reader.stop()
+            server.close()
+        return stats, lg, read_csv(lg.path)[1]
+
+    def test_every_processed_frame_logged(self):
+        stats, lg, rows = self.run_loop([POSE_JPEG, BLANK_JPEG], estimator("FAIL"))
+        seqs = {r["frame_seq"] for r in rows}
+        self.assertEqual(len(seqs), stats.processed)                  # one entry per processed frame
+        self.assertEqual(lg.frames_written, stats.processed)
+        self.assertEqual(stats.decode_failures, 0)
+        no_marker = [r for r in rows if r["pose_status"] == "no_marker"]
+        self.assertEqual(len(no_marker), stats.frames_without_markers)
+        for marker_id, (rot, t) in TRUTH.items():
+            mine = [r for r in rows if r["marker_id"] == str(marker_id)]
+            self.assertEqual(len(mine), stats.per_id[marker_id].poses_valid)
+            self.assertTrue(all(r["pose_status"] == "ok" for r in mine))
+            np.testing.assert_allclose([float(mine[-1][c]) for c in ("x_m", "y_m", "z_m")], t, atol=0.01)
+            self.assertTrue(all(r["calibration_accepted"] == "false" for r in mine))
+        self.assertTrue(all(r["timestamp_utc"].endswith("Z") for r in rows))
+
+    def test_invalid_poses_logged(self):
+        stats, _, rows = self.run_loop([POSE_JPEG], estimator(max_reprojection_error_px=1e-9), 1.0)
+        self.assertGreater(len(rows), 0)
+        self.assertEqual({r["pose_status"] for r in rows}, {"high_reprojection_error"})
+        self.assertEqual({r["calibration_accepted"] for r in rows}, {"true"})
+        self.assertEqual(len(rows), sum(s.poses_invalid for s in stats.per_id.values()))
+
+    def test_size_mismatch_logged(self):
+        stats, lg, rows = self.run_loop([FRAME_WITH], estimator(), 1.0)   # 640x480 frames
+        self.assertGreater(stats.pose_size_mismatches, 0)
+        self.assertEqual(lg.frames_written, stats.pose_size_mismatches)
+        self.assertEqual({r["pose_status"] for r in rows}, {"image_size_mismatch"})
+        self.assertEqual({r["marker_id"] for r in rows}, {"0", "1"})
+        self.assertTrue(all(r["z_m"] == "" for r in rows))
+
+
+def read_bytes(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+class PoseCsvMainTests(unittest.TestCase):
+    """main() and the CSV; the default log folder is a temporary folder."""
+
+    setUp = PoseMainTests.setUp
+    run_main = PoseMainTests.run_main
+
+    def calib(self, status="FAIL"):
+        return write_calib(os.path.join(self.log_dir, f"calib_{status}.json"), status)
+
+    def logs(self):
+        return sorted(glob.glob(os.path.join(self.log_dir, "pose_*.csv")))
+
+    def test_default_path_created(self):
+        server = MjpegServer(fps=20, frames=[POSE_JPEG, BLANK_JPEG])
+        try:
+            code, out = self.run_main(["--url", server.url, "--no-display", "--seconds", "1.0",
+                                       "--calibration", self.calib(), "--allow-provisional"])
+        finally:
+            server.close()
+        self.assertEqual(code, 0)
+        (path,) = self.logs()
+        header, rows = read_csv(path)
+        self.assertEqual(header, list(AL.POSE_CSV_COLUMNS))
+        self.assertGreater(len(rows), 0)
+        self.assertIn("Pose CSV:", out)
+        self.assertIn(path, out)
+
+    def test_custom_path(self):
+        target = os.path.join(self.log_dir, "custom", "run1.csv")
+        server = MjpegServer(fps=20, frames=[POSE_JPEG])
+        try:
+            code, out = self.run_main(["--url", server.url, "--no-display", "--seconds", "1.0",
+                                       "--calibration", self.calib("PASS"), "--pose-csv", target])
+        finally:
+            server.close()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.logs(), [])                              # nothing at the default place
+        _, rows = read_csv(target)
+        self.assertEqual({r["calibration_accepted"] for r in rows}, {"true"})
+        # an existing file is refused, unchanged
+        before = read_bytes(target)
+        code, out = self.run_main(["--url", "http://127.0.0.1:9/video", "--no-display",
+                                   "--seconds", "0.5", "--calibration", self.calib("PASS"),
+                                   "--pose-csv", target])
+        self.assertEqual(code, 2)
+        self.assertIn("already exists", out)
+        self.assertEqual(read_bytes(target), before)
+
+    def test_pose_csv_needs_calibration(self):
+        target = os.path.join(self.log_dir, "x.csv")
+        code, out = self.run_main(["--url", "http://127.0.0.1:9/video", "--no-display",
+                                   "--seconds", "0.5", "--pose-csv", target])
+        self.assertEqual(code, 2)
+        self.assertFalse(os.path.exists(target))
+
+    def test_detection_only_writes_no_csv(self):
+        os.rmdir(self.log_dir)                                         # must not be re-created
+        server = MjpegServer(fps=20)
+        try:
+            code, out = self.run_main(["--url", server.url, "--no-display", "--seconds", "1.0"])
+        finally:
+            server.close()
+        self.assertEqual(code, 0)
+        self.assertFalse(os.path.exists(self.log_dir))
+        self.assertNotIn("Pose CSV", out)
+
+    def test_closed_on_ctrl_c_and_on_error(self):
+        made = []
+
+        class Spy(AL.PoseCsvLogger):
+            def __init__(self, path):
+                super().__init__(path)
+                made.append(self)
+
+        def interrupted(*a, **k):
+            k["pose_logger"].log_frame(1, [], 0.1, False, 0.0)
+            raise KeyboardInterrupt
+
+        def crashed(*a, **k):
+            k["pose_logger"].log_frame(1, [], 0.1, False, 0.0)
+            raise RuntimeError("boom")
+
+        argv = ["--url", "http://127.0.0.1:9/video", "--no-display", "--seconds", "5",
+                "--calibration", self.calib(), "--allow-provisional"]
+        with mock.patch.object(AL, "PoseCsvLogger", Spy), mock.patch.object(AL, "run_live", interrupted):
+            code, _ = self.run_main(argv)
+        self.assertEqual(code, 0)
+        with mock.patch.object(AL, "PoseCsvLogger", Spy), mock.patch.object(AL, "run_live", crashed):
+            with self.assertRaises(RuntimeError):
+                self.run_main(argv)
+        self.assertEqual(len(made), 2)
+        for lg in made:
+            self.assertTrue(lg.closed)
+            _, rows = read_csv(lg.path)
+            self.assertEqual([r["pose_status"] for r in rows], ["no_marker"])
+
+    def test_cleanup_when_reader_start_fails(self):
+        made, stop_results = [], []
+        real_stop = AL.StreamReader.stop
+
+        class Spy(AL.PoseCsvLogger):
+            def __init__(self, path):
+                super().__init__(path)
+                made.append(self)
+
+        def spy_stop(reader, *a, **k):
+            stop_results.append(real_stop(reader, *a, **k))     # real stop(), must not raise
+            return stop_results[-1]
+
+        supra_log = logging.getLogger("supra")
+        handlers_before = list(supra_log.handlers)
+        argv = ["--url", "http://127.0.0.1:9/video", "--no-display", "--seconds", "5",
+                "--calibration", self.calib(), "--allow-provisional"]
+        with mock.patch.object(AL, "PoseCsvLogger", Spy), \
+                mock.patch.object(AL.StreamReader, "start", side_effect=OSError("start failed")), \
+                mock.patch.object(AL.StreamReader, "stop", spy_stop):
+            with self.assertRaises(OSError) as cm:               # original error not swallowed
+                self.run_main(argv)
+        self.assertEqual(str(cm.exception), "start failed")
+        (lg,) = made
+        self.assertTrue(lg.closed)                               # CSV closed
+        header, rows = read_csv(lg.path)
+        self.assertEqual((header, rows), (list(AL.POSE_CSV_COLUMNS), []))
+        self.assertEqual(stop_results, [True])                   # stop() ran once, safely
+        self.assertEqual(supra_log.handlers, handlers_before)    # console handler detached
 
 
 if __name__ == "__main__":

@@ -181,9 +181,7 @@ class StreamReader:
         self._parse_mode = "unknown"
         self._counts = collections.Counter()    # frames_by_*, bad_*, resyncs, reads ...
         self._bad_saved = 0
-        # diagnostics
-        self._conn_bytes = 0                     # bytes received on the current connection
-        self._read_marks: Deque[Tuple[int, float]] = collections.deque(maxlen=4096)  # (conn_bytes after read, read mono)
+        # diagnosticsd, read mono)
         self._diag_pending: List[dict] = []      # malformed frames still waiting for following bytes
         self._read_index = 0
         self._read_log: Deque[tuple] = collections.deque(maxlen=log_size)
@@ -191,6 +189,8 @@ class StreamReader:
         self._parse_ms_total = 0.0
         self._parse_ms_max = 0.0
         self._pending_frame_times: List[tuple] = []
+        self._conn_bytes = 0                     # bytes received on the current connection
+        self._read_marks: Deque[Tuple[int, float]] = collections.deque(maxlen=4096)  # (conn_bytes after rea
         self._parts_total = 0                    # frame candidates that reached _accept() (P1)
         self._parts_rejected = 0                 # of those, rejected as malformed
         self._last_part_index = 0                # part_index of the candidate just validated

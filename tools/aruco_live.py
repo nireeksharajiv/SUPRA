@@ -28,7 +28,15 @@ Y green, Z blue = out of the printed face) for valid poses.
     and shown in red); detection continues.
   * Accuracy has not been validated against measured distances.
 
-Nothing is written to disk. Keys: Q or Esc = quit.
+CSV pose log (only with --calibration): every processed frame is written to
+data/logs/pose/pose_<local date>_<time>.csv, or to --pose-csv PATH. One row
+per detected marker (in detection order, so duplicate IDs each keep their own
+pose), one "no_marker" row for a frame without markers, and
+"image_size_mismatch" rows for frames refused pose. Values that do not exist
+are left blank. timestamp_utc is when the frame ARRIVED at this laptop, not
+when the phone captured it. Existing files are never overwritten.
+
+Without --calibration nothing is written to disk. Keys: Q or Esc = quit.
 
 Usage (from the project folder):
     python tools\aruco_live.py
@@ -36,14 +44,17 @@ Usage (from the project folder):
     python tools\aruco_live.py --ids 0,1,2,3,4 --preview-width 960
     python tools\aruco_live.py --no-display --seconds 60      # statistics only
     python tools\aruco_live.py --calibration data\calibration\results\<run>\camera_intrinsics.json --allow-provisional
+    python tools\aruco_live.py --calibration <json> --allow-provisional --pose-csv data\logs\pose\run1.csv
 """
 
 import argparse
 import collections
+import csv
 import logging
 import os
 import sys
 import time
+from datetime import datetime, timezone
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
@@ -60,6 +71,7 @@ from tools.capture_calibration import DEFAULT_CONFIG, load_config           # no
 TOOL_VERSION = "tools/aruco_live.py v2"
 WINDOW = "SUPRA ArUco detection  (Q/Esc = quit)"
 FPS_WINDOW_S = 2.0          # FPS figures are averaged over the last 2 s
+DEFAULT_POSE_LOG_DIR = os.path.join(REPO_ROOT, "data", "logs", "pose")
 
 log = logging.getLogger("supra.tools.aruco_live")
 
@@ -265,6 +277,127 @@ def estimate_frame_poses(estimator, result):
 
 
 # --------------------------------------------------------------------------
+# CSV pose log (only with pose estimation on)
+# --------------------------------------------------------------------------
+
+NO_MARKER = "no_marker"
+IMAGE_SIZE_MISMATCH = "image_size_mismatch"
+
+POSE_CSV_COLUMNS = (
+    "timestamp_utc", "frame_seq", "marker_id", "pose_status", "calibration_accepted",
+    "x_m", "y_m", "z_m", "distance_m", "reprojection_rms_px", "reprojection_max_px",
+    "ambiguity_ratio", "pose_time_ms",
+    "detection_index",      # position of the marker in this frame's detections (0, 1, ...)
+    "duplicate_id",         # true if another marker in the same frame has the same ID
+)
+
+
+def _num(value, fmt):
+    """Number as text; None (not measured) becomes an empty cell."""
+    if value is None:
+        return ""
+    return format(float(value), fmt)
+
+
+def utc_iso(epoch_s):
+    """time.time() value -> ISO 8601 UTC with microseconds, e.g. 2026-12-13T01:52:03.123456Z."""
+    return datetime.fromtimestamp(epoch_s, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def default_pose_csv_path(log_dir=None, now=None):
+    """data/logs/pose/pose_YYYYMMDD_HHMMSS.csv (local time, like the session folders);
+    _1, _2, ... is added if that name is taken."""
+    log_dir = DEFAULT_POSE_LOG_DIR if log_dir is None else log_dir
+    stamp = (now or datetime.now()).strftime("%Y%m%d_%H%M%S")
+    path = os.path.join(log_dir, f"pose_{stamp}.csv")
+    k = 1
+    while os.path.exists(path):
+        path = os.path.join(log_dir, f"pose_{stamp}_{k}.csv")
+        k += 1
+    return path
+
+
+class PoseCsvLogger:
+    """Writes one CSV row per marker pose (or one per frame without markers).
+
+    The file is created new (an existing file is never overwritten: FileExistsError),
+    the header is written at once, and every frame is flushed, so a crash or
+    power cut loses at most the frame being written. Use close() or `with`."""
+
+    def __init__(self, path):
+        self.path = os.path.abspath(path)
+        parent = os.path.dirname(self.path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        self._file = open(self.path, "x", newline="", encoding="utf-8")
+        self._writer = csv.writer(self._file)
+        self._writer.writerow(POSE_CSV_COLUMNS)
+        self._file.flush()
+        self.rows_written = 0
+        self.frames_written = 0
+
+    @property
+    def closed(self):
+        return self._file.closed
+
+    def _write(self, rows):
+        self._writer.writerows(rows)
+        self._file.flush()
+        self.rows_written += len(rows)
+        self.frames_written += 1
+
+    def log_frame(self, frame_seq, poses, pose_time_ms, calibration_accepted, timestamp):
+        """Rows for one frame whose markers went through the pose estimator.
+        `poses` is the estimator's list, one MarkerPose per detection in the same
+        order, so each row carries that detection's own pose."""
+        ts, acc = utc_iso(timestamp), "true" if calibration_accepted else "false"
+        t_ms = _num(pose_time_ms, ".3f")
+        if not poses:
+            self._write([[ts, frame_seq, "", NO_MARKER, acc] + [""] * 7 + [t_ms, "", ""]])
+            return
+        counts = collections.Counter(p.marker_id for p in poses)
+        rows = []
+        for k, p in enumerate(poses):
+            if p.tvec_m is not None:
+                x, y, z = (float(v) for v in p.tvec_m)
+                xyz = [_num(x, ".6f"), _num(y, ".6f"), _num(z, ".6f"), _num(p.distance_m, ".6f")]
+            else:
+                xyz = ["", "", "", ""]
+            rows.append([ts, frame_seq, p.marker_id, p.status,
+                         "true" if p.calibration_accepted else "false", *xyz,
+                         _num(p.reprojection_rms_px, ".4f"), _num(p.reprojection_max_px, ".4f"),
+                         _num(p.ambiguity_ratio, ".4f"), t_ms,
+                         k, "true" if counts[p.marker_id] > 1 else "false"])
+        self._write(rows)
+
+    def log_size_mismatch(self, frame_seq, result, calibration_accepted, timestamp):
+        """Rows for a frame refused pose because its size differs from the
+        calibration's: one per detected marker (no pose values), or one row
+        without a marker ID if nothing was detected."""
+        ts, acc = utc_iso(timestamp), "true" if calibration_accepted else "false"
+        markers = list(result.markers) if result is not None else []
+        if not markers:
+            self._write([[ts, frame_seq, "", IMAGE_SIZE_MISMATCH, acc] + [""] * 8 + ["", ""]])
+            return
+        counts = collections.Counter(m.marker_id for m in markers)
+        self._write([[ts, frame_seq, m.marker_id, IMAGE_SIZE_MISMATCH, acc] + [""] * 8
+                     + [k, "true" if counts[m.marker_id] > 1 else "false"]
+                     for k, m in enumerate(markers)])
+
+    def close(self):
+        if not self._file.closed:
+            self._file.flush()
+            self._file.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+
+# --------------------------------------------------------------------------
 # Preview
 # --------------------------------------------------------------------------
 
@@ -357,12 +490,13 @@ def draw_overlay(canvas, lines, cv2):
 
 
 def run_live(reader, detector, stats, cv2=None, preview_width=960, seconds=0.0,
-             display=True, pose_estimator=None):
+             display=True, pose_estimator=None, pose_logger=None):
     """Main loop. Stops on Q/Esc, window close, or after `seconds` (> 0).
     Only the newest frame is fetched (get_latest), so the loop never falls
     behind: frames that arrive while it is busy are counted as skipped.
     With pose_estimator (ArucoPoseEstimator), each processed frame's markers
-    also get a camera-relative pose; detection is unchanged."""
+    also get a camera-relative pose; detection is unchanged. With pose_logger
+    (PoseCsvLogger), every processed frame's pose outcome is also written to CSV."""
     import numpy as np
     if display:
         cv2.namedWindow(WINDOW, cv2.WINDOW_AUTOSIZE)
@@ -383,10 +517,17 @@ def run_live(reader, detector, stats, cv2=None, preview_width=960, seconds=0.0,
                     try:
                         poses, pose_ms = estimate_frame_poses(pose_estimator, result)
                         stats.record_poses(poses, pose_ms)
+                        if pose_logger is not None:
+                            pose_logger.log_frame(packet.seq, poses, pose_ms,
+                                                  pose_estimator.camera.accepted, packet.arrival_time)
                     except ImageSizeMismatchError as exc:
                         if stats.pose_size_mismatches == 0:
                             log.warning("No pose: %s", exc)
                         stats.record_pose_size_mismatch(exc)
+                        if pose_logger is not None:
+                            pose_logger.log_size_mismatch(packet.seq, result,
+                                                          pose_estimator.camera.accepted,
+                                                          packet.arrival_time)
                 if display:
                     drawn = draw_detections(image, result)
                     if poses:
@@ -462,6 +603,9 @@ def main(argv=None):
                         "(poses are then labelled PROVISIONAL)")
     p.add_argument("--marker-size", type=float, default=DEFAULT_MARKER_SIZE_M,
                    help=f"outer black-square side in metres (default {DEFAULT_MARKER_SIZE_M}, measured)")
+    p.add_argument("--pose-csv", metavar="PATH",
+                   help="CSV file for the per-frame pose log (needs --calibration; must not "
+                        "exist yet). Default: data/logs/pose/pose_<date>_<time>.csv")
     args = p.parse_args(argv)
 
     cfg = load_config(args.config)
@@ -483,6 +627,13 @@ def main(argv=None):
     if args.allow_provisional and not args.calibration:
         print("--allow-provisional only applies together with --calibration")
         return 2
+    if args.pose_csv and not args.calibration:
+        print("--pose-csv only applies together with --calibration (pose is off without it)")
+        return 2
+    if args.pose_csv and os.path.exists(args.pose_csv):
+        print(f"ERROR: {args.pose_csv} already exists; choose a new --pose-csv path "
+              f"(existing logs are never overwritten)")
+        return 2
     if args.calibration:
         try:
             camera = CameraModel.from_intrinsics_file(args.calibration,
@@ -499,12 +650,6 @@ def main(argv=None):
     if not args.no_display:
         import cv2   # noqa: F811  (window functions only needed with a display)
 
-    console = logging.StreamHandler()
-    console.setFormatter(logging.Formatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s"))
-    root = logging.getLogger("supra")
-    root.setLevel(logging.INFO)
-    root.addHandler(console)
-
     rcfg = cfg.get("reader", {})
     reader = StreamReader(url,
                           connect_timeout=float(rcfg.get("connect_timeout_s", 5.0)),
@@ -513,30 +658,55 @@ def main(argv=None):
                           max_reconnect_delay=float(rcfg.get("max_reconnect_delay_s", 10.0)),
                           username=rcfg.get("username"), password=rcfg.get("password"))
     stats = LiveStats()
-    log.info("URL %s | dictionary %s | ids %s", url, args.dictionary,
-             args.ids if args.ids is not None else "all")
+    pose_logger = None
     if pose_estimator is not None:
-        cam = pose_estimator.camera
-        log.info("Pose ON: %s | calibration %s%s | %dx%d | marker %.4f m | "
-                 "camera-relative marker position, not drone position",
-                 args.calibration, cam.quality_status,
-                 "" if cam.accepted else " (PROVISIONAL)", cam.image_size[0], cam.image_size[1],
-                 pose_estimator.marker_size_m)
-    reader.start()
+        csv_path = args.pose_csv or default_pose_csv_path()
+        try:
+            pose_logger = PoseCsvLogger(csv_path)        # opened last, closed in the finally below
+        except OSError as exc:                           # includes FileExistsError
+            print(f"ERROR: cannot create pose CSV {csv_path}: {exc}")
+            return 2
+
+    # Everything opened from here on is released in the finally below, whatever happens
+    console = logging.StreamHandler()
+    console.setFormatter(logging.Formatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s"))
+    root = logging.getLogger("supra")
+    root.setLevel(logging.INFO)
+    root.addHandler(console)
     try:
+        log.info("URL %s | dictionary %s | ids %s", url, args.dictionary,
+                 args.ids if args.ids is not None else "all")
+        if pose_estimator is not None:
+            cam = pose_estimator.camera
+            log.info("Pose ON: %s | calibration %s%s | %dx%d | marker %.4f m | "
+                     "camera-relative marker position, not drone position",
+                     args.calibration, cam.quality_status,
+                     "" if cam.accepted else " (PROVISIONAL)", cam.image_size[0], cam.image_size[1],
+                     pose_estimator.marker_size_m)
+            log.info("Pose CSV: %s", pose_logger.path)
+        reader.start()
         run_live(reader, detector, stats, cv2, args.preview_width, args.seconds,
-                 display=not args.no_display, pose_estimator=pose_estimator)
+                 display=not args.no_display, pose_estimator=pose_estimator,
+                 pose_logger=pose_logger)
     except KeyboardInterrupt:
         log.info("Interrupted with Ctrl+C")
     finally:
-        reader.stop()
-        if cv2 is not None:
+        # Nested so that a failure in one step cannot skip the others; any error
+        # raised before this point still propagates after cleanup.
+        try:
+            if pose_logger is not None:
+                pose_logger.close()          # flushed per frame; close() is idempotent
+        finally:
             try:
-                cv2.destroyAllWindows()
-            except Exception:
-                pass
-        rstats = reader.stats()
-        root.removeHandler(console)
+                reader.stop()                # safe if start() failed: no thread, no response
+                if cv2 is not None:
+                    try:
+                        cv2.destroyAllWindows()
+                    except Exception:
+                        pass
+                rstats = reader.stats()
+            finally:
+                root.removeHandler(console)
 
     s = stats.summary()
     print()
@@ -564,6 +734,8 @@ def main(argv=None):
             mean = f"{d['mean_distance_m']:.3f} m" if d["mean_distance_m"] else "-"
             print(f"  id {marker_id}: {d['valid']} valid / {d['invalid']} invalid poses, "
                   f"mean distance {mean}{sd}")
+        print(f"Pose CSV: {pose_logger.rows_written} row(s) for {pose_logger.frames_written} "
+              f"frame(s) -> {pose_logger.path}")
     print(f"Stream: {rstats.get('frames_received')} frames received, "
           f"{rstats.get('disconnects')} disconnect(s), "
           f"{rstats.get('bad_frames')} malformed frame(s) rejected by the reader")
