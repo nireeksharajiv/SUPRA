@@ -490,7 +490,11 @@ def draw_overlay(canvas, lines, cv2):
 
 
 def run_live(reader, detector, stats, cv2=None, preview_width=960, seconds=0.0,
+<<<<<<< HEAD
              display=True, pose_estimator=None, pose_logger=None):
+=======
+             display=True, pose_estimator=None, ml_worker=None):
+>>>>>>> 2d8585c (Integrate asynchronous solar panel ML classification with ArUco pipeline)
     """Main loop. Stops on Q/Esc, window close, or after `seconds` (> 0).
     Only the newest frame is fetched (get_latest), so the loop never falls
     behind: frames that arrive while it is busy are counted as skipped.
@@ -501,6 +505,8 @@ def run_live(reader, detector, stats, cv2=None, preview_width=960, seconds=0.0,
     if display:
         cv2.namedWindow(WINDOW, cv2.WINDOW_AUTOSIZE)
     last_seq, canvas_base, last_packet = 0, None, None
+    latest_ml_result = None
+    latest_ml_error = None
     t_end = time.perf_counter() + seconds if seconds and seconds > 0 else None
     while True:
         packet = reader.get_latest(newer_than=last_seq, timeout=0.05)
@@ -538,6 +544,12 @@ def run_live(reader, detector, stats, cv2=None, preview_width=960, seconds=0.0,
                                            interpolation=cv2.INTER_AREA)
                     canvas_base = drawn
         now = time.perf_counter()
+        if ml_worker is not None:
+            ml_status = ml_worker.get_status()
+            if ml_status.get("latest_result") is not None:
+                latest_ml_result = ml_status["latest_result"]
+            latest_ml_error = ml_status.get("last_error")
+
         if display:
             canvas = (canvas_base.copy() if canvas_base is not None
                       else np.zeros((540, preview_width or 960, 3), np.uint8))
@@ -547,6 +559,33 @@ def run_live(reader, detector, stats, cv2=None, preview_width=960, seconds=0.0,
                                   camera=pose_estimator.camera if pose_estimator is not None else None)
             if last_packet is None:
                 lines.append(("Waiting for the stream...", (0, 255, 255)))
+
+            if ml_worker is not None:
+                if latest_ml_result is not None:
+                    pred = latest_ml_result["prediction"]
+                    seq = latest_ml_result["frame_seq"]
+                    status = pred.get("status")
+                    if status == "untrained_demo":
+                        ml_text = (f"ML DEMO - UNTRAINED | no valid classification "
+                                   f"| frame {seq} | inference {pred['inference_time_ms']:.1f} ms")
+                        ml_colour = (0, 200, 255)
+                    elif status == "classified":
+                        ml_text = (f"ML: {pred['predicted_class']} "
+                                   f"{pred['confidence']:.1f}% | frame {seq} "
+                                   f"| {pred['inference_time_ms']:.1f} ms")
+                        ml_colour = (0, 255, 0)
+                    else:
+                        ml_text = (f"ML: UNCERTAIN | frame {seq} "
+                                   f"| confidence {pred['confidence']:.1f}%")
+                        ml_colour = (0, 200, 255)
+                elif latest_ml_error:
+                    ml_text = f"ML ERROR: {latest_ml_error[:90]}"
+                    ml_colour = (0, 0, 255)
+                else:
+                    ml_text = "ML: waiting for first inference..."
+                    ml_colour = (0, 255, 255)
+                lines.append((ml_text, ml_colour))
+
             cv2.imshow(WINDOW, draw_overlay(canvas, lines, cv2))
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), ord("Q"), 27):
@@ -603,10 +642,23 @@ def main(argv=None):
                         "(poses are then labelled PROVISIONAL)")
     p.add_argument("--marker-size", type=float, default=DEFAULT_MARKER_SIZE_M,
                    help=f"outer black-square side in metres (default {DEFAULT_MARKER_SIZE_M}, measured)")
+<<<<<<< HEAD
     p.add_argument("--pose-csv", metavar="PATH",
                    help="CSV file for the per-frame pose log (needs --calibration; must not "
                         "exist yet). Default: data/logs/pose/pose_<date>_<time>.csv")
+=======
+    ml_group = p.add_mutually_exclusive_group()
+    ml_group.add_argument("--ml", action="store_true",
+                          help="enable trained solar-panel ML classification")
+    ml_group.add_argument("--ml-demo", action="store_true",
+                          help="run explicitly untrained ML demo; outputs are NOT classifications")
+    p.add_argument("--ml-interval", type=float, default=1.0,
+                   help="minimum interval between ML inferences in seconds (default: 1.0)")
+>>>>>>> 2d8585c (Integrate asynchronous solar panel ML classification with ArUco pipeline)
     args = p.parse_args(argv)
+
+    if args.ml_interval < 0:
+        p.error("--ml-interval must be >= 0")
 
     cfg = load_config(args.config)
     url = args.url or cfg.get("stream_url")
@@ -658,7 +710,36 @@ def main(argv=None):
                           max_reconnect_delay=float(rcfg.get("max_reconnect_delay_s", 10.0)),
                           username=rcfg.get("username"), password=rcfg.get("password"))
     stats = LiveStats()
+<<<<<<< HEAD
     pose_logger = None
+=======
+    ml_worker = None
+    ml_enabled = args.ml or args.ml_demo
+    if ml_enabled:
+        try:
+            # Lazy import: default ArUco-only mode does not load PyTorch.
+            from ml.inference import SUPRAClassifier
+            from ml.video_worker import SUPRAVideoWorker
+
+            classifier = SUPRAClassifier(allow_untrained=args.ml_demo)
+            ml_worker = SUPRAVideoWorker(
+                reader,
+                classifier=classifier,
+                inference_interval=args.ml_interval,
+            )
+            if args.ml_demo:
+                log.warning("ML DEMO MODE: model is untrained; no valid class predictions will be shown.")
+            else:
+                log.info("Trained ML classification enabled.")
+        except Exception as exc:
+            # ML is optional: a missing checkpoint or ML initialization error
+            # must not prevent the ArUco camera pipeline from running.
+            log.error("ML initialization failed; continuing with ArUco only: %s", exc)
+            ml_worker = None
+
+    log.info("URL %s | dictionary %s | ids %s", url, args.dictionary,
+             args.ids if args.ids is not None else "all")
+>>>>>>> 2d8585c (Integrate asynchronous solar panel ML classification with ArUco pipeline)
     if pose_estimator is not None:
         csv_path = args.pose_csv or default_pose_csv_path()
         try:
@@ -674,6 +755,7 @@ def main(argv=None):
     root.setLevel(logging.INFO)
     root.addHandler(console)
     try:
+<<<<<<< HEAD
         log.info("URL %s | dictionary %s | ids %s", url, args.dictionary,
                  args.ids if args.ids is not None else "all")
         if pose_estimator is not None:
@@ -697,6 +779,20 @@ def main(argv=None):
             if pose_logger is not None:
                 pose_logger.close()          # flushed per frame; close() is idempotent
         finally:
+=======
+        if ml_worker is not None:
+            ml_worker.start()
+        run_live(reader, detector, stats, cv2, args.preview_width, args.seconds,
+                 display=not args.no_display, pose_estimator=pose_estimator,
+                 ml_worker=ml_worker)
+    except KeyboardInterrupt:
+        log.info("Interrupted with Ctrl+C")
+    finally:
+        if ml_worker is not None:
+            ml_worker.stop()
+        reader.stop()
+        if cv2 is not None:
+>>>>>>> 2d8585c (Integrate asynchronous solar panel ML classification with ArUco pipeline)
             try:
                 reader.stop()                # safe if start() failed: no thread, no response
                 if cv2 is not None:
@@ -720,6 +816,25 @@ def main(argv=None):
               f"({d['detection_rate'] * 100:.1f}%), mean side {d['mean_side_px']} px")
     if not s["per_id"]:
         print("  No markers detected.")
+    if ml_worker is not None:
+        ml_status = ml_worker.get_status()
+        ml_result = ml_status.get("latest_result")
+        if ml_result is None:
+            print(f"ML: no completed inference. Last error: {ml_status.get('last_error')}")
+        else:
+            pred = ml_result["prediction"]
+            if pred["status"] == "untrained_demo":
+                print(f"ML DEMO (UNTRAINED): inference ran on frame {ml_result['frame_seq']}; "
+                      "no valid classification produced.")
+            elif pred["status"] == "classified":
+                print(f"ML: {pred['predicted_class']} ({pred['confidence']:.1f}%) "
+                      f"on frame {ml_result['frame_seq']}.")
+            else:
+                print(f"ML: uncertain ({pred['confidence']:.1f}%) "
+                      f"on frame {ml_result['frame_seq']}.")
+        if ml_status.get("last_error"):
+            print(f"ML last error: {ml_status['last_error']}")
+
     if pose_estimator is not None:
         ps = s["pose"] or {}
         label = "" if pose_estimator.camera.accepted else " - PROVISIONAL calibration"
