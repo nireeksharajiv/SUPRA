@@ -352,6 +352,145 @@ class RuntimeTests(unittest.TestCase):
             self.assertIsNone(recovered["components"]["camera"]["error"])
         asyncio.run(flow())
 
+    def test_imu_receiver_exception_during_shutdown_keeps_runtime_unconfirmed(self):
+        runtime = SupraRuntime(enable_imu=False, enable_camera=False, enable_ml=False)
+
+        async def flow():
+            await runtime.start()
+            runtime._imu_stop = asyncio.Event()
+
+            async def failing_receiver():
+                await runtime._imu_stop.wait()
+                raise RuntimeError("receiver cleanup failed")
+
+            runtime._imu_task = asyncio.create_task(failing_receiver())
+            await runtime.stop()
+            snapshot = runtime.get_system_snapshot()
+            self.assertEqual(snapshot["system_status"], "shutdown_failed")
+            self.assertEqual(snapshot["components"]["imu"]["status"], "error")
+            self.assertIn("receiver cleanup failed", snapshot["components"]["imu"]["error"])
+            self.assertTrue(runtime._started)
+
+            # Retrying must not turn a failed receiver task into a successful stop.
+            await runtime.stop()
+            self.assertEqual(runtime.get_system_snapshot()["system_status"], "shutdown_failed")
+            self.assertTrue(runtime._started)
+
+        asyncio.run(flow())
+
+    def test_imu_shutdown_timeout_is_bounded_and_retryable_without_cancellation(self):
+        runtime = SupraRuntime(enable_imu=False, enable_camera=False, enable_ml=False,
+                               imu_shutdown_timeout_seconds=0.02)
+
+        async def flow():
+            await runtime.start()
+            runtime._imu_stop = asyncio.Event()
+            release_receiver = asyncio.Event()
+
+            async def delayed_receiver():
+                await runtime._imu_stop.wait()
+                await release_receiver.wait()
+
+            runtime._imu_task = asyncio.create_task(delayed_receiver())
+            await runtime.stop()
+            timed_out = runtime.get_system_snapshot()
+            self.assertEqual(timed_out["system_status"], "shutdown_failed")
+            self.assertIn("did not stop within 0.02s", timed_out["components"]["imu"]["error"])
+            self.assertFalse(runtime._imu_task.cancelled())
+            self.assertFalse(runtime._imu_task.done())
+            self.assertTrue(runtime._started)
+
+            release_receiver.set()
+            await runtime.stop()
+            self.assertTrue(runtime._imu_task.done())
+            self.assertEqual(runtime.get_system_snapshot()["system_status"], "stopped")
+            self.assertFalse(runtime._started)
+
+        asyncio.run(flow())
+
+    def test_camera_reader_is_cleaned_up_if_processor_thread_start_fails(self):
+        class TrackingReader(FakeReader):
+            def __init__(self, url):
+                super().__init__(url)
+                self.stop_calls = 0
+
+            def stop(self, timeout=None):
+                self.stop_calls += 1
+                return super().stop(timeout)
+
+        holder = {}
+        runtime = SupraRuntime(
+            enable_imu=False, enable_camera=True, enable_ml=False,
+            stream_config=Path(__file__).resolve().parents[1] / "config" / "stream_config.json",
+            camera_url="http://example.invalid/video",
+            calibration_path="camera.json", reader_factory=lambda url: holder.setdefault(
+                "reader", TrackingReader(url)),
+            detector_factory=lambda **opts: FakeDetector(),
+            camera_model_factory=_fake_model,
+            pose_estimator_factory=lambda model, **opts: FakePoseEstimator(),
+        )
+
+        async def flow():
+            with patch("supra_core.integration.runtime.threading.Thread.start",
+                       side_effect=RuntimeError("processor thread start failed")):
+                await runtime.start()
+            reader = holder["reader"]
+            self.assertTrue(reader.started)
+            self.assertTrue(reader.stopped)
+            self.assertEqual(reader.stop_calls, 1)
+            self.assertEqual(runtime.get_system_snapshot()["components"]["camera"]["status"], "error")
+            self.assertEqual(runtime.get_system_snapshot()["system_status"], "running")
+            await runtime.stop()
+            self.assertEqual(runtime.get_system_snapshot()["system_status"], "stopped")
+
+        asyncio.run(flow())
+
+    def test_camera_reader_cleanup_failure_is_reported_and_retryable(self):
+        class FailingCleanupReader(FakeReader):
+            def __init__(self, url):
+                super().__init__(url)
+                self.reader_thread = SimpleNamespace(alive=True)
+                self._thread = SimpleNamespace(is_alive=lambda: self.reader_thread.alive)
+                self.stop_calls = 0
+
+            def stop(self, timeout=None):
+                self.stop_calls += 1
+                super().stop(timeout)
+                # Simulate stop() claiming success while its worker remains alive.
+                return True
+
+        holder = {}
+        runtime = SupraRuntime(
+            enable_imu=False, enable_camera=True, enable_ml=False,
+            stream_config=Path(__file__).resolve().parents[1] / "config" / "stream_config.json",
+            camera_url="http://example.invalid/video",
+            calibration_path="camera.json", reader_factory=lambda url: holder.setdefault(
+                "reader", FailingCleanupReader(url)),
+            detector_factory=lambda **opts: FakeDetector(),
+            camera_model_factory=_fake_model,
+            pose_estimator_factory=lambda model, **opts: FakePoseEstimator(),
+        )
+
+        async def flow():
+            with patch("supra_core.integration.runtime.threading.Thread.start",
+                       side_effect=RuntimeError("processor thread start failed")):
+                await runtime.start()
+            snapshot = runtime.get_system_snapshot()
+            self.assertEqual(snapshot["components"]["camera"]["status"], "error")
+            self.assertIn("camera reader thread is still alive", snapshot["components"]["camera"]["error"])
+            self.assertEqual(snapshot["system_status"], "degraded")
+            self.assertTrue(runtime._started)
+
+            reader = holder["reader"]
+            reader.reader_thread.alive = False
+            await runtime.stop()
+            recovered = runtime.get_system_snapshot()
+            self.assertEqual(recovered["system_status"], "stopped")
+            self.assertEqual(recovered["components"]["camera"]["status"], "stopped")
+            self.assertIsNone(recovered["components"]["camera"]["error"])
+
+        asyncio.run(flow())
+
     def test_shared_imu_instance_is_injected_into_receiver(self):
         captured = []
 

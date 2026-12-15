@@ -7,6 +7,7 @@ from collections import deque
 from datetime import datetime, timezone
 import json
 import logging
+import math
 from pathlib import Path
 import threading
 import time
@@ -50,6 +51,7 @@ class SupraRuntime:
         camera_frame_stale_after_seconds: float = 1.0,
         aruco_stale_after_seconds: float = 1.0,
         pose_stale_after_seconds: float = 1.0,
+        imu_shutdown_timeout_seconds: float = 5.0,
         reader_factory: Callable[..., Any] | None = None,
         detector_factory: Callable[..., Any] | None = None,
         camera_model_factory: Callable[..., Any] | None = None,
@@ -68,6 +70,12 @@ class SupraRuntime:
         self.marker_size_m = marker_size_m
         self.inference_interval = inference_interval
         self.imu_host, self.imu_port = imu_host, imu_port
+        if isinstance(imu_shutdown_timeout_seconds, bool) \
+                or not isinstance(imu_shutdown_timeout_seconds, (int, float)) \
+                or not math.isfinite(imu_shutdown_timeout_seconds) \
+                or imu_shutdown_timeout_seconds <= 0:
+            raise ValueError("imu_shutdown_timeout_seconds must be a positive finite number")
+        self.imu_shutdown_timeout_seconds = float(imu_shutdown_timeout_seconds)
         self.reader_factory, self.detector_factory = reader_factory, detector_factory
         self.camera_model_factory = camera_model_factory
         self.pose_estimator_factory = pose_estimator_factory
@@ -136,7 +144,8 @@ class SupraRuntime:
         if self.enable_camera:
             self._start_camera()
         if self.enable_ml:
-            if self.reader is not None:
+            camera_status = self.state.get_system_snapshot()["components"]["camera"]["status"]
+            if self.reader is not None and camera_status == "running":
                 # Checkpoint loading can be slow; keep the asyncio IMU loop responsive.
                 await asyncio.to_thread(self._start_ml)
             else:
@@ -154,6 +163,7 @@ class SupraRuntime:
             logger.error("IMU receiver stopped: %s", message)
 
     def _start_camera(self) -> None:
+        reader_start_attempted = False
         try:
             config = json.loads(self.stream_config.read_text(encoding="utf-8"))
             url = self.camera_url or config.get("stream_url")
@@ -221,6 +231,7 @@ class SupraRuntime:
             self._pose_error = pose_error
             self.state.update_camera({"enabled": True, "connected": False,
                                       "stream_state": "CONNECTING", "stream_url": url})
+            reader_start_attempted = True
             self.reader.start()
             self._camera_thread = threading.Thread(
                 target=self._camera_loop, name="SUPRA-Camera-Processor", daemon=True,
@@ -231,6 +242,11 @@ class SupraRuntime:
 
         except Exception as exc:
             message = f"{type(exc).__name__}: {exc}"
+            cleanup_errors = self._cleanup_partial_camera_start(reader_start_attempted)
+            if cleanup_errors:
+                message = f"{message}; cleanup failed: {'; '.join(cleanup_errors)}"
+                self._shutdown_errors["camera"] = message
+                self.state.set_system_status("degraded")
             self.state.set_component("camera", "error", message)
             self.state.set_component("aruco", "error", message)
             logger.exception("Camera component failed to start")
@@ -238,6 +254,37 @@ class SupraRuntime:
                 self.state.update_ml(None, message, enabled=True, running=False,
                                      model_type=self._ml_model_type, model_status="error",
                                      model_path=self._ml_model_path)
+
+    def _cleanup_partial_camera_start(self, reader_start_attempted: bool) -> list[str]:
+        """Stop camera resources that may have started before pipeline setup failed."""
+        errors = []
+        camera_thread = self._camera_thread
+        thread_started = camera_thread is not None and camera_thread.is_alive()
+        if reader_start_attempted or thread_started:
+            self._camera_stop.set()
+            if self.reader is not None:
+                try:
+                    result = self.reader.stop()
+                    if result is False:
+                        raise TimeoutError("camera reader did not stop before its timeout")
+                    reader_thread = getattr(self.reader, "_thread", None)
+                    if reader_thread is not None and reader_thread.is_alive():
+                        raise TimeoutError("camera reader thread is still alive after stop")
+                except Exception as exc:
+                    errors.append(f"camera reader: {type(exc).__name__}: {exc}")
+            if camera_thread is not None and camera_thread is threading.current_thread():
+                errors.append("camera processor: cannot join the current thread")
+            elif camera_thread is not None and camera_thread.ident is None:
+                # Thread.start() failed before a native thread was created.
+                self._camera_thread = None
+            elif camera_thread is not None:
+                try:
+                    camera_thread.join(3.0)
+                    if camera_thread.is_alive():
+                        raise TimeoutError("camera processor thread is still alive after 3s")
+                except Exception as exc:
+                    errors.append(f"camera processor: {type(exc).__name__}: {exc}")
+        return errors
 
     def _start_ml(self) -> None:
         try:
@@ -444,19 +491,41 @@ class SupraRuntime:
                 self._imu_stop.set()
             if self._imu_task is not None:
                 try:
-                    results = await asyncio.gather(self._imu_task, return_exceptions=True)
-                    if results and isinstance(results[0], BaseException) \
-                            and not self._imu_task.cancelled():
-                        error = results[0]
-                        message = f"shutdown: {type(error).__name__}: {error}"
-                        self.state.set_component("imu", "error", message)
-                        logger.error("IMU receiver ended with an error during shutdown: %s", message)
+                    if self._imu_task.cancelled():
+                        raise asyncio.CancelledError
+                    await asyncio.wait_for(
+                        asyncio.shield(self._imu_task),
+                        timeout=self.imu_shutdown_timeout_seconds,
+                    )
+                except asyncio.TimeoutError:
+                    if self._imu_task.done() and not self._imu_task.cancelled():
+                        task_error = self._imu_task.exception()
+                        if task_error is None:
+                            task_error = RuntimeError("IMU receiver task ended unexpectedly")
+                        message = f"shutdown: {type(task_error).__name__}: {task_error}"
+                        logger.error("IMU receiver shutdown failed: %s", message)
+                    else:
+                        message = f"shutdown: TimeoutError: IMU receiver did not stop within " \
+                            f"{self.imu_shutdown_timeout_seconds:g}s"
+                        logger.error(message)
+                    unconfirmed.add("imu")
+                    self._shutdown_errors["imu"] = message
+                    self.state.set_component("imu", "error", message)
                 except Exception as exc:
                     unconfirmed.add("imu")
                     message = f"shutdown: {type(exc).__name__}: {exc}"
                     self._shutdown_errors["imu"] = message
                     self.state.set_component("imu", "error", message)
                     logger.exception("IMU receiver shutdown failed")
+                except asyncio.CancelledError:
+                    # Do not swallow cancellation of the runtime's shutdown caller.
+                    if asyncio.current_task() and asyncio.current_task().cancelling():
+                        raise
+                    unconfirmed.add("imu")
+                    message = "shutdown: CancelledError: IMU receiver task was cancelled unexpectedly"
+                    self._shutdown_errors["imu"] = message
+                    self.state.set_component("imu", "error", message)
+                    logger.error(message)
 
             current = self.state.get_system_snapshot()["components"]
             for name in ("imu", "camera", "aruco", "pose", "ml"):
