@@ -1,3 +1,17 @@
+# Web API and telemetry WebSocket server
+fastapi==0.168.0
+uvicorn[standard]==0.57.0
 websockets==17.4
-numpy==2.5.5
+
+# Computer vision and image processing
+numpy==2.5.4
 opencv-contrib-python==5.1.0.95
+pillow==13.0.0
+imagehash==5.0.3
+
+# Machine learning and scientific computing
+torch==2.11.0
+torchvision==0.26.0
+scipy==1.17.1
+scikit-learn==1.9.1
+matplotlib==3.11.2
