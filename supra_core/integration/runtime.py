@@ -15,6 +15,7 @@ from typing import Any, Callable
 
 from supra_core.integration.state import IntegrationState
 from supra_core.telemetry.imu_service import IMUTelemetryService
+from supra_core.telemetry.serial_gps_service import SerialGPSTelemetryService
 
 ROOT = Path(__file__).resolve().parents[2]
 logger = logging.getLogger("supra.integration")
@@ -36,6 +37,12 @@ class SupraRuntime:
         self,
         *,
         enable_imu: bool = True,
+        enable_gps: bool = False,
+        gps_serial_port: str | None = None,
+        gps_baud_rate: int | None = None,
+        gps_read_timeout: float = 1.0,
+        gps_reconnect_interval: float = 3.0,
+        gps_stale_after_seconds: float = 2.0,
         enable_camera: bool = True,
         enable_ml: bool = False,
         stream_config: str | Path = ROOT / "config" / "stream_config.json",
@@ -60,6 +67,13 @@ class SupraRuntime:
         worker_factory: Callable[..., Any] | None = None,
     ) -> None:
         self.enable_imu = enable_imu
+        self.enable_gps = enable_gps
+        self.gps_serial_port = gps_serial_port
+        self.gps_baud_rate = gps_baud_rate
+        self.gps_read_timeout = gps_read_timeout
+        self.gps_reconnect_interval = gps_reconnect_interval
+        if enable_gps and (not gps_serial_port or gps_baud_rate is None):
+            raise ValueError("enabled GPS requires --gps-serial-port and --gps-baud-rate")
         self.enable_camera = enable_camera
         self.enable_ml = enable_ml
         self.stream_config = Path(stream_config)
@@ -85,8 +99,10 @@ class SupraRuntime:
             camera_frame_stale_after_seconds=camera_frame_stale_after_seconds,
             aruco_stale_after_seconds=aruco_stale_after_seconds,
             pose_stale_after_seconds=pose_stale_after_seconds,
+            gps_stale_after_seconds=gps_stale_after_seconds,
         )
         self.imu_service: IMUTelemetryService | None = None
+        self.gps_service: SerialGPSTelemetryService | None = None
         self.reader = None
         self.detector = None
         self.pose_estimator = None
@@ -116,7 +132,9 @@ class SupraRuntime:
             "connected": False, "fresh": False, "last_packet_age_ms": None,
             "telemetry": None,
         }, enabled=self.enable_imu)
+        self.state.set_gps_connection(False, enabled=self.enable_gps)
         self.state.set_component("imu", "starting" if self.enable_imu else "disabled")
+        self.state.set_component("gps", "starting" if self.enable_gps else "disabled")
         self.state.set_component("camera", "starting" if self.enable_camera else "disabled")
         self.state.set_component("aruco", "starting" if self.enable_camera else "disabled")
         self.state.set_component("pose", "starting" if self.enable_camera else "disabled")
@@ -140,6 +158,28 @@ class SupraRuntime:
             except Exception as exc:
                 self.state.set_component("imu", "error", f"{type(exc).__name__}: {exc}")
                 logger.exception("IMU component failed to start")
+
+        if self.enable_gps:
+            try:
+                self.gps_service = SerialGPSTelemetryService(
+                    self.gps_serial_port, self.gps_baud_rate,
+                    read_timeout=self.gps_read_timeout,
+                    reconnect_interval=self.gps_reconnect_interval,
+                    on_reading=self.state.update_gps,
+                    on_connection=lambda connected, error=None: self.state.set_gps_connection(
+                        connected, error, enabled=True
+                    ),
+                )
+                await self.gps_service.start()
+                self.state.set_component("gps", "waiting", details={
+                    "serial_port": self.gps_serial_port,
+                    "baud_rate": self.gps_baud_rate,
+                })
+            except Exception as exc:
+                message = f"{type(exc).__name__}: {exc}"
+                self.state.set_gps_connection(False, message, enabled=True)
+                self.state.set_component("gps", "error", message)
+                logger.exception("GPS component failed to start; continuing without GPS")
 
         if self.enable_camera:
             self._start_camera()
@@ -470,6 +510,17 @@ class SupraRuntime:
             await stop_service("ML worker", self.ml_worker, "ml")
             await stop_service("camera reader", self.reader, "camera")
 
+            if self.gps_service is not None:
+                try:
+                    await self.gps_service.stop()
+                    self.state.set_gps_connection(False, enabled=self.enable_gps)
+                except Exception as exc:
+                    unconfirmed.add("gps")
+                    message = f"shutdown: {type(exc).__name__}: {exc}"
+                    self._shutdown_errors["gps"] = message
+                    self.state.set_component("gps", "error", message)
+                    logger.exception("GPS receiver shutdown failed")
+
             for name, worker, timeout, component in (
                 ("camera processor", self._camera_thread, 3.0, "camera"),
                 ("ML monitor", self._ml_monitor_thread, 1.0, "ml"),
@@ -528,7 +579,7 @@ class SupraRuntime:
                     logger.error(message)
 
             current = self.state.get_system_snapshot()["components"]
-            for name in ("imu", "camera", "aruco", "pose", "ml"):
+            for name in ("imu", "gps", "camera", "aruco", "pose", "ml"):
                 component = current.get(name, {})
                 if name not in unconfirmed and name in self._shutdown_errors:
                     self._shutdown_errors.pop(name, None)
@@ -562,6 +613,9 @@ class SupraRuntime:
                                      model_type=self._ml_model_type, model_status="error",
                                      model_path=self._ml_model_path)
         return self.state.get_system_snapshot()
+
+    def get_gps_snapshot(self) -> dict[str, Any]:
+        return self.state.get_gps_snapshot()
 
     def get_imu_snapshot(self) -> dict[str, Any]:
         if self.imu_service is None:

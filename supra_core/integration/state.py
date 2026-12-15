@@ -19,11 +19,13 @@ class IntegrationState:
 
     def __init__(self, *, camera_frame_stale_after_seconds: float = 1.0,
                  aruco_stale_after_seconds: float = 1.0,
-                 pose_stale_after_seconds: float = 1.0) -> None:
+                 pose_stale_after_seconds: float = 1.0,
+                 gps_stale_after_seconds: float = 2.0) -> None:
         thresholds = {
             "camera_frame": camera_frame_stale_after_seconds,
             "aruco": aruco_stale_after_seconds,
             "pose": pose_stale_after_seconds,
+            "gps": gps_stale_after_seconds,
         }
         for name, value in thresholds.items():
             if isinstance(value, bool) or not isinstance(value, (int, float)) \
@@ -33,6 +35,7 @@ class IntegrationState:
         self._camera_frame_updated_mono: float | None = None
         self._aruco_updated_mono: float | None = None
         self._valid_pose_updated_mono: float | None = None
+        self._gps_updated_mono: float | None = None
         self._current_frame_has_valid_pose = False
         self._lock = threading.RLock()
         self._snapshot: dict[str, Any] = {
@@ -41,11 +44,17 @@ class IntegrationState:
             "health": "starting",
             "components": {
                 name: {"status": "starting", "error": None}
-                for name in ("imu", "camera", "aruco", "pose", "ml")
+                for name in ("imu", "gps", "camera", "aruco", "pose", "ml")
             },
             "imu": {
                 "enabled": False, "connected": False, "fresh": False,
                 "last_packet_age_ms": None, "telemetry": None,
+            },
+            "gps": {
+                "enabled": False, "connected": False, "available": False,
+                "fix_status": "no_fix", "fix_valid": False, "fresh": False,
+                "stale": True, "last_update_timestamp_utc": None,
+                "last_packet_age_ms": None, "telemetry": None, "error": None,
             },
             "camera": {
                 "enabled": False, "connected": False, "stream_state": "IDLE",
@@ -116,6 +125,61 @@ class IntegrationState:
                 component.update({"status": status, "error": None})
             self._refresh_health()
             self._touch()
+
+    def set_gps_connection(self, connected: bool, error: str | None = None,
+                           *, enabled: bool = True) -> None:
+        with self._lock:
+            gps = self._snapshot["gps"]
+            gps.update({"enabled": enabled, "connected": bool(connected), "error": error})
+            if not enabled:
+                status = "disabled"
+            elif connected:
+                status = "receiving" if gps.get("fix_valid") else "waiting"
+            else:
+                status = "disconnected" if gps.get("available") else "waiting"
+            component = self._snapshot["components"]["gps"]
+            if component.get("status") not in ("stopped",):
+                component.update({"status": status, "error": None})
+            self._refresh_health()
+            self._touch()
+
+    def update_gps(self, reading: dict[str, Any], *, enabled: bool = True) -> None:
+        """Store one normalized NMEA GPS reading and validate coordinates."""
+        status = reading.get("fix_status", "invalid")
+        if status not in ("fix", "no_fix", "invalid"):
+            raise ValueError("GPS fix_status must be fix, no_fix, or invalid")
+        lat, lon = reading.get("latitude"), reading.get("longitude")
+        valid = status == "fix"
+        if valid:
+            if isinstance(lat, bool) or isinstance(lon, bool) \
+                    or not isinstance(lat, (int, float)) or not isinstance(lon, (int, float)) \
+                    or not math.isfinite(lat) or not math.isfinite(lon) \
+                    or not -90 <= lat <= 90 or not -180 <= lon <= 180:
+                raise ValueError("valid GPS fix requires finite in-range coordinates")
+        else:
+            lat = lon = None
+        now_mono = time.perf_counter()
+        now_utc = utc_now()
+        normalized = deepcopy(reading)
+        normalized.update({"latitude": lat, "longitude": lon,
+                           "fix_status": status, "fix_valid": valid})
+        with self._lock:
+            self._gps_updated_mono = now_mono
+            self._snapshot["gps"].update({
+                "enabled": enabled, "available": True,
+                "fix_status": status, "fix_valid": valid,
+                "last_update_timestamp_utc": now_utc,
+                "last_packet_age_ms": 0.0, "telemetry": normalized,
+                "error": None,
+            })
+            component = self._snapshot["components"]["gps"]
+            if component.get("status") != "stopped":
+                component.update({"status": "receiving" if valid else "waiting", "error": None})
+            self._refresh_health()
+            self._touch()
+
+    def get_gps_snapshot(self) -> dict[str, Any]:
+        return self.get_system_snapshot()["gps"]
 
     def update_camera(self, details: dict[str, Any]) -> None:
         with self._lock:
@@ -243,6 +307,17 @@ class IntegrationState:
                 return None if updated is None else max(0.0, (now_mono - updated) * 1000.0)
 
             frame_age = age_ms(self._camera_frame_updated_mono)
+            gps_age = age_ms(self._gps_updated_mono)
+            gps_connected = bool(snapshot["gps"].get("connected"))
+            gps_data_current = gps_age is not None \
+                and gps_age <= self._freshness_thresholds["gps"] * 1000.0
+            gps_fresh = gps_connected and bool(snapshot["gps"].get("fix_valid")) \
+                and gps_data_current
+            snapshot["gps"].update({
+                "last_packet_age_ms": gps_age,
+                "fresh": gps_fresh,
+                "stale": not gps_data_current,
+            })
             camera_live = bool(snapshot["camera"].get("connected")) and frame_age is not None \
                 and frame_age <= self._freshness_thresholds["camera_frame"] * 1000.0
             snapshot["camera"].update({

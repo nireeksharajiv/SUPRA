@@ -258,15 +258,13 @@ for diagnostics only; consumers must use position only when both `fix_valid`
 and `fresh` are true. A disconnected adapter sets `connected: false` and
 `fresh: false` immediately.
 
-The GPS teammate can implement a standalone adapter with `start()`, `stop()`,
-and `get_latest_fix()` methods. The application coordinator reads the complete
-latest object (including a no-fix/disconnected state) and passes it to the
-GPS-owned integration hook `runtime.publish_gps_snapshot(fix)`. That hook will
-store the latest contract object under `get_system_snapshot()["gps"]`; a
-FastAPI route can expose the same nested object. The hook does not exist in
-this runtime today and must be added by the GPS-owning change. The adapter
-must not write IMU, camera, ArUco or pose state directly. This section adds no
-GPS acquisition or fabricated fix data.
+The main runtime now supports optional physical serial GPS through the NMEA
+receiver documented in `docs/physical_gps.md`. It stores that source in
+`IntegrationState` and exposes it through `get_gps_snapshot()` and the `gps`
+entry in `get_system_snapshot()`. Android GPS remains on the separate
+`TelemetryService` WebSocket path and its existing `TelemetryState`; these two
+processes do not share state or arbitrate between GPS sources. Do not start
+both launchers together when both attempt to bind IMU port 8765.
 
 ## Limitations and extension points
 
@@ -280,4 +278,5 @@ GPS acquisition or fabricated fix data.
   classify damage independently.
 - There is no sensor fusion, global UAV positioning, flight control or
   autonomous navigation.
-- GPS is outside this runtime's scope.
+- Physical GPS serial operation has automated mocked-input coverage but has
+  not been validated against an attached GPS module.

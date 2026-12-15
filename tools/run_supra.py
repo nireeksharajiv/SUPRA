@@ -28,6 +28,13 @@ def parse_ids(value: str) -> list[int] | None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run integrated SUPRA telemetry and inspection services")
     parser.add_argument("--no-imu", action="store_true", help="disable the IMU WebSocket receiver")
+    parser.add_argument("--enable-gps", action="store_true",
+                        help="enable optional physical serial GPS (requires serial port and baud rate)")
+    parser.add_argument("--gps-serial-port", help="physical GPS serial port, for example COM4")
+    parser.add_argument("--gps-baud-rate", type=int,
+                        help="baud rate specified by the GPS module documentation")
+    parser.add_argument("--gps-read-timeout", type=float, default=1.0)
+    parser.add_argument("--gps-reconnect-interval", type=float, default=3.0)
     parser.add_argument("--no-camera", action="store_true", help="disable camera and ArUco processing")
     parser.add_argument("--enable-ml", action="store_true", help="enable optional experimental binary SolNet inference")
     parser.add_argument("--stream-config", type=Path, default=ROOT / "config" / "stream_config.json")
@@ -53,6 +60,11 @@ async def run(args: argparse.Namespace) -> None:
     )
     runtime = SupraRuntime(
         enable_imu=not args.no_imu,
+        enable_gps=args.enable_gps,
+        gps_serial_port=args.gps_serial_port,
+        gps_baud_rate=args.gps_baud_rate,
+        gps_read_timeout=args.gps_read_timeout,
+        gps_reconnect_interval=args.gps_reconnect_interval,
         enable_camera=not args.no_camera,
         enable_ml=args.enable_ml,
         stream_config=args.stream_config,
@@ -77,7 +89,14 @@ async def run(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
-    args = build_parser().parse_args()
+    parser = build_parser()
+    args = parser.parse_args()
+    if args.enable_gps and (not args.gps_serial_port or args.gps_baud_rate is None):
+        parser.error("--enable-gps requires --gps-serial-port and --gps-baud-rate")
+    if args.gps_baud_rate is not None and args.gps_baud_rate <= 0:
+        parser.error("--gps-baud-rate must be positive")
+    if args.gps_read_timeout <= 0 or args.gps_reconnect_interval <= 0:
+        parser.error("GPS timeout and reconnect interval must be positive")
     try:
         asyncio.run(run(args))
     except KeyboardInterrupt:
