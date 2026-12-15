@@ -1,29 +1,49 @@
 import asyncio
 import csv
-import importlib.util
 import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 from websockets.asyncio.client import connect
 
 from supra_core.telemetry.service import TelemetryService
+from supra_core.integration.runtime import SupraRuntime
+from tools import imu_receiver as imu_module
 
-STAGE_ROOT = Path(__file__).resolve().parents[1]
-GPS_RECEIVER_PATH = Path(
-    r"D:\SUPRA_GPS_WORK\SUPRA_GPS_Implementation\SUPRA_Python\tools\gps_receiver.py"
-)
+class MockGPSReceiver:
+    """Test-only WebSocket adapter. It does not represent GPS hardware."""
+
+    def __init__(self, log_dir):
+        self.log_dir = Path(log_dir)
+        self.log_file = None
+
+    def open_log(self):
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        self.log_file = (self.log_dir / "mock-gps.csv").open("w", newline="", encoding="utf-8")
+        self.writer = csv.DictWriter(self.log_file, fieldnames=["packet_sequence", "latitude", "longitude"])
+        self.writer.writeheader()
+
+    async def handle(self, websocket, on_packet, on_connection):
+        on_connection(True)
+        try:
+            async for message in websocket:
+                packet = json.loads(message)
+                self.writer.writerow({key: packet.get(key) for key in ("packet_sequence", "latitude", "longitude")})
+                self.log_file.flush()
+                on_packet(packet)
+        finally:
+            on_connection(False)
+
+    def close(self):
+        if self.log_file is not None:
+            self.log_file.flush()
+            self.log_file.close()
+            self.log_file = None
 
 
-def load_module(name, path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    import sys
-
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
+GPS_MODULE = SimpleNamespace(GPSReceiver=MockGPSReceiver)
 
 
 def gps_packet(sequence=1):
@@ -59,9 +79,40 @@ def imu_packet(sequence=1):
 
 
 class TelemetryServiceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_runtime_exposes_injected_gps_and_unconfigured_is_unavailable(self):
+        unavailable = SupraRuntime(enable_imu=False, enable_camera=False, enable_gps=True)
+        await unavailable.start()
+        try:
+            snapshot = unavailable.get_system_snapshot()
+            self.assertEqual(snapshot["gps"]["status"], "unavailable")
+            self.assertIsNone(snapshot["gps"]["latest"])
+        finally:
+            await unavailable.stop()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = SupraRuntime(
+                enable_imu=False, enable_camera=False, enable_gps=True,
+                gps_receiver_module=GPS_MODULE, gps_host="127.0.0.1", gps_port=0,
+                gps_log_dir=Path(tmp) / "gps",
+            )
+            await runtime.start()
+            try:
+                port = runtime.telemetry_service.bound_ports["gps"]
+                async with connect(f"ws://127.0.0.1:{port}") as websocket:
+                    await websocket.send(json.dumps(gps_packet(24)))
+                    for _ in range(50):
+                        status = runtime.get_gps_snapshot()
+                        if status["available"]:
+                            break
+                        await asyncio.sleep(0.01)
+                    self.assertEqual(status["latest"]["sequence_number"], 24)
+                    self.assertTrue(status["is_fresh"])
+                    self.assertEqual(runtime.get_system_snapshot()["gps"]["status"], "valid_fix")
+            finally:
+                await runtime.stop()
+
     async def test_both_existing_receivers_update_state_and_write_csv(self):
-        imu_module = load_module("staged_imu_receiver", STAGE_ROOT / "tools" / "imu_receiver.py")
-        gps_module = load_module("staged_gps_receiver", GPS_RECEIVER_PATH)
+        gps_module = GPS_MODULE
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             service = TelemetryService(

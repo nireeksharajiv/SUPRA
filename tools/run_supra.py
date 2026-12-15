@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import os
 from pathlib import Path
 import signal
 import sys
@@ -14,6 +15,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from supra_core.integration.runtime import SupraRuntime  # noqa: E402
+from tools.telemetry_service import load_module_from_path  # noqa: E402
 
 
 def parse_ids(value: str) -> list[int] | None:
@@ -42,6 +44,20 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--inference-interval", type=float, default=1.0)
     parser.add_argument("--imu-host", default="0.0.0.0")
     parser.add_argument("--imu-port", type=int, default=8765)
+    parser.add_argument("--imu-stale-after", type=float, default=1.0, metavar="SECONDS")
+    parser.add_argument("--imu-log-dir", type=Path, default=ROOT / "data" / "logs" / "imu")
+    configured_gps_receiver = os.environ.get("SUPRA_GPS_RECEIVER", "").strip()
+    parser.add_argument("--enable-gps", action="store_true",
+                        help="enable the built-in serial NMEA receiver (unless --gps-receiver is given)")
+    parser.add_argument("--gps-receiver", type=Path,
+                        default=Path(configured_gps_receiver).expanduser() if configured_gps_receiver else None,
+                        help="external GPS receiver module path (or SUPRA_GPS_RECEIVER)")
+    parser.add_argument("--gps-config", type=Path, default=ROOT / "config" / "gps_config.json",
+                        help="serial GPS configuration file used with --enable-gps")
+    parser.add_argument("--gps-host", default="0.0.0.0")
+    parser.add_argument("--gps-port", type=int, default=8766)
+    parser.add_argument("--gps-stale-after", type=float, default=30.0, metavar="SECONDS")
+    parser.add_argument("--gps-log-dir", type=Path, default=ROOT / "data" / "logs" / "gps")
     parser.add_argument("--log-level", default="INFO", choices=("DEBUG", "INFO", "WARNING", "ERROR"))
     return parser
 
@@ -51,6 +67,13 @@ async def run(args: argparse.Namespace) -> None:
         level=getattr(logging, args.log_level),
         format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
     )
+    if args.gps_receiver is not None:
+        gps_module = load_module_from_path("supra_gps_receiver", args.gps_receiver)
+    elif args.enable_gps:
+        os.environ["SUPRA_GPS_CONFIG"] = str(args.gps_config.expanduser().resolve())
+        from supra_core.telemetry import gps_receiver as gps_module
+    else:
+        gps_module = None
     runtime = SupraRuntime(
         enable_imu=not args.no_imu,
         enable_camera=not args.no_camera,
@@ -64,6 +87,14 @@ async def run(args: argparse.Namespace) -> None:
         inference_interval=args.inference_interval,
         imu_host=args.imu_host,
         imu_port=args.imu_port,
+        imu_stale_after_seconds=args.imu_stale_after,
+        imu_log_dir=args.imu_log_dir,
+        enable_gps=args.enable_gps or gps_module is not None,
+        gps_receiver_module=gps_module,
+        gps_host=args.gps_host,
+        gps_port=args.gps_port,
+        gps_log_dir=args.gps_log_dir,
+        gps_stale_after_seconds=args.gps_stale_after,
     )
     await runtime.start()
     logging.getLogger("supra.launcher").info(

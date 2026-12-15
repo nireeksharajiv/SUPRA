@@ -230,7 +230,8 @@ async def handle_client(
     writer,
     telemetry_service=None,
     on_packet=None,
-    on_connection=None
+    on_connection=None,
+    on_connect=None,
 ):
     """Handle an Android IMU WebSocket connection."""
 
@@ -249,6 +250,10 @@ async def handle_client(
                 reason="IMU receiver already has a client"
             )
             return
+    elif on_connect is not None and not on_connect():
+        logging.warning("Rejecting concurrent IMU client: %s", remote)
+        await websocket.close(code=1013, reason="IMU receiver already has a client")
+        return
 
     logging.info("Phone connected: %s", remote)
 
@@ -382,7 +387,10 @@ async def serve_receiver(
     stop_event=None,
     on_packet=None,
     on_connection=None,
-    log_dir=None
+    log_dir=None,
+    on_connect=None,
+    ready_event=None,
+    on_listening=None,
 ):
     """Serve IMU packets using the caller-owned telemetry service."""
 
@@ -396,7 +404,8 @@ async def serve_receiver(
                 writer,
                 telemetry_service,
                 on_packet,
-                on_connection
+                on_connection,
+                on_connect,
             ),
             host,
             port,
@@ -418,6 +427,9 @@ async def serve_receiver(
             )
 
             logging.info("Waiting for phone connection...")
+            if ready_event is not None:
+                ready_event.set()
+            _notify(on_listening)
 
             if stop_event is None:
                 await asyncio.Future()

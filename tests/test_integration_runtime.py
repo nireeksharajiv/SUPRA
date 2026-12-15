@@ -494,8 +494,12 @@ class RuntimeTests(unittest.TestCase):
     def test_shared_imu_instance_is_injected_into_receiver(self):
         captured = []
 
-        async def fake_serve(service, host, port, stop_event):
+        async def fake_serve(service, host, port, stop_event, **kwargs):
             captured.append((service, host, port))
+            if kwargs.get("ready_event"):
+                kwargs["ready_event"].set()
+            if kwargs.get("on_listening"):
+                kwargs["on_listening"]()
             await stop_event.wait()
 
         runtime = SupraRuntime(enable_imu=True, enable_camera=False, imu_port=0)
@@ -506,6 +510,23 @@ class RuntimeTests(unittest.TestCase):
                 self.assertIs(runtime.imu_service, captured[0][0])
                 self.assertEqual(captured[0][2], 0)
                 await runtime.stop()
+            asyncio.run(flow())
+
+    def test_imu_bind_failure_is_reported_before_start_returns(self):
+        async def failed_serve(*_args, **_kwargs):
+            raise OSError("port already in use")
+
+        runtime = SupraRuntime(enable_imu=True, enable_camera=False, imu_port=0)
+        with patch("tools.imu_receiver.serve_receiver", side_effect=failed_serve):
+            async def flow():
+                await runtime.start()
+                snapshot = runtime.get_system_snapshot()
+                self.assertEqual(snapshot["components"]["imu"]["status"], "error")
+                self.assertIn("port already in use", snapshot["components"]["imu"]["error"])
+                self.assertEqual(snapshot["health"], "degraded")
+                await runtime.stop()
+                self.assertEqual(runtime.get_system_snapshot()["system_status"], "shutdown_failed")
+
             asyncio.run(flow())
 
     def test_integrated_websocket_updates_shared_snapshot_and_csv(self):
@@ -642,21 +663,51 @@ class RuntimeTests(unittest.TestCase):
             snapshot = runtime.get_system_snapshot()
             self.assertEqual(snapshot["ml"]["status"], "disabled")
             self.assertEqual(snapshot["camera"]["stream_state"], "IDLE")
+            imu = runtime.get_imu_snapshot()
+            self.assertFalse(imu["enabled"])
+            self.assertFalse(imu["connected"])
+            self.assertEqual(imu["connection_status"], "disconnected")
+            self.assertIsNone(imu["telemetry"])
+            self.assertIsNone(imu["raw"])
+            self.assertIsNone(imu["calibrated"])
+            self.assertTrue(imu["telemetry_stale"])
             await runtime.stop()
         asyncio.run(flow())
         self.assertEqual(runtime.get_system_snapshot()["system_status"], "stopped")
 
     def test_imu_packets_and_freshness_are_visible_in_system_snapshot(self):
-        runtime = SupraRuntime(enable_imu=True, enable_camera=False)
+        runtime = SupraRuntime(enable_imu=True, enable_camera=False,
+                               imu_stale_after_seconds=0.02)
         runtime.imu_service = IMUTelemetryService(stale_after_seconds=0.02)
         runtime.imu_service.mark_connected()
         runtime.imu_service.update(_sample_packet())
+        runtime.telemetry_state.set_receiver_status("imu", "listening")
+        runtime.telemetry_state.set_connection("imu", True)
+        runtime.telemetry_state.update_imu(_sample_packet())
         snapshot = runtime.get_system_snapshot()
         self.assertTrue(snapshot["imu"]["connected"])
         self.assertTrue(snapshot["imu"]["fresh"])
         self.assertEqual(snapshot["imu"]["telemetry"]["packet_sequence"], 1)
         time.sleep(0.03)
         self.assertFalse(runtime.get_imu_snapshot()["fresh"])
+
+    def test_disconnected_recent_imu_packet_is_not_reported_live(self):
+        runtime = SupraRuntime(enable_imu=False, enable_camera=False, imu_stale_after_seconds=5.0)
+        runtime.imu_service = IMUTelemetryService(stale_after_seconds=5.0)
+        runtime.imu_service.update(_sample_packet())
+        runtime.telemetry_state.set_receiver_status("imu", "listening")
+        runtime.telemetry_state.update_imu(_sample_packet())
+
+        imu = runtime.get_imu_snapshot()
+        self.assertFalse(imu["connected"])
+        self.assertTrue(imu["packet_fresh"])
+        self.assertFalse(imu["fresh"])
+        self.assertFalse(imu["telemetry_fresh"])
+
+        snapshot = runtime.get_system_snapshot()
+        self.assertTrue(snapshot["imu"]["packet_fresh"])
+        self.assertFalse(snapshot["imu"]["fresh"])
+        self.assertFalse(snapshot["imu"]["telemetry_fresh"])
 
     def test_ml_inference_status_failure_is_reported_without_stopping_camera(self):
         class FailingWorker:
@@ -683,7 +734,11 @@ class RuntimeTests(unittest.TestCase):
             asyncio.run(runtime.stop())
 
     def test_camera_failure_isolated_from_imu(self):
-        async def fake_serve(_service, _host, _port, stop_event):
+        async def fake_serve(_service, _host, _port, stop_event, **kwargs):
+            if kwargs.get("ready_event"):
+                kwargs["ready_event"].set()
+            if kwargs.get("on_listening"):
+                kwargs["on_listening"]()
             await stop_event.wait()
 
         runtime = SupraRuntime(enable_imu=True, enable_camera=True,

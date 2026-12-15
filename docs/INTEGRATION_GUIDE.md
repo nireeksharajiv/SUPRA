@@ -51,9 +51,9 @@ fallback is used for the binary classifier.
 ## Camera and calibration configuration
 
 The camera URL is loaded from [stream_config.json](../config/stream_config.json)
-unless `--camera-url` is supplied. The current local value is
-`http://192.168.1.16:8080/video`; set it to the IP Webcam address reachable
-from this laptop if that address changes. No URL is embedded in the runtime.
+unless `--camera-url` is supplied. Keep the IP Webcam address configured for
+the current laptop in that file; the runtime does not embed a machine-specific
+address.
 
 The default camera intrinsics file is:
 
@@ -88,7 +88,7 @@ Useful options:
 ```powershell
 python tools/run_supra.py --help
 python tools/run_supra.py --no-imu --allow-provisional
-python tools/run_supra.py --camera-url http://192.168.1.16:8080/video --marker-ids 2,3 --allow-provisional
+python tools/run_supra.py --marker-ids 2,3 --allow-provisional
 python tools/run_supra.py --enable-ml --inference-interval 1.5 --allow-provisional
 ```
 
@@ -179,8 +179,12 @@ ml = runtime.get_latest_ml_result()
 ```
 
 Call `await runtime.stop()` during application shutdown. The snapshot includes
-component health/errors, IMU, camera, ArUco detections, poses and ML state.
-`IntegrationState` returns defensive copies.
+component health/errors, GPS, IMU, camera, ArUco detections, poses and ML state.
+`IntegrationState` and `TelemetryState` return defensive copies. GPS is enabled
+only when an external receiver module is supplied; an absent module is reported
+as unavailable and no position is fabricated. See
+[telemetry_api_contract.md](telemetry_api_contract.md) for exact methods,
+schemas, the versioned adapter interface and a FastAPI lifespan example.
 
 Python objects are not shared between separate processes. The future FastAPI
 backend can consume this interface by owning `SupraRuntime` in its application
@@ -189,85 +193,20 @@ a separate process from `tools/run_supra.py`, the team must agree on an IPC
 contract (for example a local service or message transport); this integration
 does not invent or expose a second network API.
 
-## GPS contract v1 (documentation only)
+## GPS integration status
 
-GPS remains owned by the GPS teammate. Acquisition and a runtime publication
-method are not implemented here. This versioned JSON object is the contract
-the adapter should emit; a receiver with no current fix still emits the full
-object with nullable measurement fields:
-
-```json
-{
-  "schema_version": "supra.gps.fix.v1",
-  "enabled": true,
-  "connected": true,
-  "fix_status": "3d",
-  "fix_valid": true,
-  "fix_quality": "autonomous",
-  "latitude_deg": 12.9716,
-  "longitude_deg": 77.5946,
-  "altitude_m": 920.0,
-  "ground_speed_m_s": 1.2,
-  "course_over_ground_deg": 84.0,
-  "satellites_used": 9,
-  "hdop": 0.8,
-  "measurement_timestamp_utc": "2026-12-15T10:30:00+00:00",
-  "received_at_utc": "2026-12-15T10:30:00.120+00:00",
-  "age_ms": 120,
-  "fresh": true
-}
-```
-
-All fields shown are required keys. `latitude_deg`, `longitude_deg`,
-`altitude_m`, `ground_speed_m_s`, `course_over_ground_deg`,
-`measurement_timestamp_utc`, `satellites_used`, and `hdop` may have null values
-when unavailable; the keys must still be present. Types are: strings for
-version, status, quality and timestamps; booleans for enabled/connected/fix
-valid/fresh; finite JSON numbers (never booleans) for coordinates, altitude,
-speed, course and HDOP; a nonnegative integer or null for satellite count; and
-a nonnegative number or null for age in milliseconds.
-
-The only optional object key is `altitude_datum`; if `altitude_m` is non-null,
-this key is required and is either `ellipsoid` or `mean_sea_level`.
-
-`fix_status` is one of `no_fix`, `invalid`, `2d`, `3d`. `fix_quality` is one of
-`unknown`, `standalone`, `differential`, `rtk_float`, `rtk_fixed`. For a valid
-2D/3D fix, `fix_valid` is true; otherwise it is false. Latitude and longitude
-are WGS 84 degrees in [-90, 90] and [-180, 180]. Altitude is metres above the
-datum named by optional adapter metadata `altitude_datum` (`ellipsoid` or
-`mean_sea_level`); use null for altitude if that datum cannot be established.
-Speed is
-ground speed in metres/second and must be nonnegative. Course-over-ground is
-degrees clockwise from true north in [0, 360); it is null when course is not
-meaningful, including at zero/near-zero speed. `satellites_used` counts
-satellites used in the solution (not merely visible); HDOP is dimensionless.
-
-`measurement_timestamp_utc` is the receiver's UTC time for the fix. It is null
-when the receiver supplies no valid measurement time. `received_at_utc` is the
-laptop UTC time when the adapter received the latest receiver message, even
-when it reports no fix. `age_ms` is computed from that local receipt using a
-monotonic clock; `fresh` is true only when connected, fix-valid, and no more
-than 2,000 ms old. The freshness threshold is an adapter setting and must be
-reported in deployment configuration. Device UTC and laptop UTC must not be
-subtracted to compute age.
-
-For `no_fix` or `invalid`, set `fix_valid: false`, `fresh: false`, and position,
-altitude, speed and course fields to null. Keep receiver connection, quality,
-satellite count and HDOP if reported. A stale last good fix may be retained
-for diagnostics only; consumers must use position only when both `fix_valid`
-and `fresh` are true. A disconnected adapter sets `connected: false` and
-`fresh: false` immediately.
-
-The GPS teammate can implement a standalone adapter with `start()`, `stop()`,
-and `get_latest_fix()` methods. The application coordinator reads the complete
-latest object (including a no-fix/disconnected state) and passes it to the
-GPS-owned integration hook `runtime.publish_gps_snapshot(fix)`. That hook will
-store the latest contract object under `get_system_snapshot()["gps"]`; a
-FastAPI route can expose the same nested object. The hook does not exist in
-this runtime today and must be added by the GPS-owning change. The adapter
-must not write IMU, camera, ArUco or pose state directly. This section adds no
-GPS acquisition or fabricated fix data.
-
+SUPRA now includes an optional serial NMEA 0183 receiver in
+`supra_core.telemetry.gps_receiver`. It parses GP/GN GGA and RMC sentences and
+publishes paired validated fixes through the existing TelemetryState callback.
+Injected WebSocket receiver modules remain supported. GPS is disabled by
+default; enable it with `--enable-gps --gps-config config/gps_config.json` and
+set the actual serial port and matching baud rate in that file. The sample
+configuration leaves GPS disabled and the port unset. `pyserial>=3.5,<4` is
+required to access hardware (`python -m pip install "pyserial>=3.5,<4"`);
+parsing tests do not need it. The runtime publishes snapshots through `get_gps_snapshot()` and
+`get_system_snapshot()["gps"]`. See
+[telemetry_api_contract.md](telemetry_api_contract.md) for field meanings,
+freshness and limitations. No physical GPS module or fix has been validated.
 ## Limitations and extension points
 
 - Android IMU reception has not been verified against physical phone traffic
@@ -280,4 +219,4 @@ GPS acquisition or fabricated fix data.
   classify damage independently.
 - There is no sensor fusion, global UAV positioning, flight control or
   autonomous navigation.
-- GPS is outside this runtime's scope.
+- GPS receiver hardware and port/baud compatibility have not been validated.

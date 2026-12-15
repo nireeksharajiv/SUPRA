@@ -1,0 +1,9 @@
+{
+  "enabled": false,
+  "port": null,
+  "baud_rate": 9600,
+  "read_timeout_seconds": 1.0,
+  "reconnect_interval_seconds": 2.0,
+  "pair_window_seconds": 2.0,
+  "logging": true
+}

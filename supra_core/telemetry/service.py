@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import asdict
+from dataclasses import asdict, is_dataclass
+import logging
 from pathlib import Path
 from typing import Any
 
 from websockets.asyncio.server import serve
 
 from .state import TelemetryState
+
+logger = logging.getLogger("supra.telemetry")
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
 class TelemetryService:
@@ -23,27 +27,29 @@ class TelemetryService:
     def __init__(
         self,
         *,
-        imu_receiver: Any,
-        gps_receiver_module: Any,
+        imu_receiver: Any | None = None,
+        gps_receiver_module: Any | None = None,
         imu_host: str = "0.0.0.0",
         imu_port: int = 8765,
         gps_host: str = "0.0.0.0",
         gps_port: int = 8766,
-        imu_log_dir: Path,
-        gps_log_dir: Path,
+        imu_log_dir: Path | None = None,
+        gps_log_dir: Path | None = None,
         state: TelemetryState | None = None,
     ) -> None:
         self.imu_receiver = imu_receiver
         self.gps_receiver_module = gps_receiver_module
         self.imu_host, self.imu_port = imu_host, imu_port
         self.gps_host, self.gps_port = gps_host, gps_port
-        self.imu_log_dir = Path(imu_log_dir)
-        self.gps_log_dir = Path(gps_log_dir)
+        self.imu_log_dir = Path(imu_log_dir) if imu_log_dir else PROJECT_ROOT / "data" / "logs" / "imu"
+        self.gps_log_dir = Path(gps_log_dir) if gps_log_dir else PROJECT_ROOT / "data" / "logs" / "gps"
         self.state = state or TelemetryState()
         self._imu_server = None
         self._gps_server = None
         self._imu_csv_file = None
         self._gps_receiver = None
+        self._close_lock = asyncio.Lock()
+        self._started = False
 
     @property
     def bound_ports(self) -> dict[str, int | None]:
@@ -59,64 +65,132 @@ class TelemetryService:
         return int(server.sockets[0].getsockname()[1])
 
     async def start(self) -> None:
-        if self._imu_server is not None or self._gps_server is not None:
+        if self._started or self._imu_server is not None or self._gps_server is not None:
             raise RuntimeError("telemetry service is already started")
-
-        self._imu_csv_file, imu_writer = self.imu_receiver.create_csv_logger(
-            self.imu_log_dir
-        )
+        if self.imu_receiver is None and self.gps_receiver_module is None:
+            raise RuntimeError("no telemetry receiver is configured")
+        if self.imu_receiver is not None:
+            self.state.set_receiver_status("imu", "starting")
+        else:
+            self.state.set_receiver_status("imu", "unavailable")
+        if self.gps_receiver_module is not None:
+            self.state.set_receiver_status("gps", "starting")
+        else:
+            self.state.set_receiver_status("gps", "unavailable")
         try:
-            self._gps_receiver = self.gps_receiver_module.GPSReceiver(self.gps_log_dir)
-            self._gps_receiver.open_log()
-            self._imu_server = await serve(
-                lambda websocket: self.imu_receiver.handle_client(
-                    websocket,
-                    self._imu_csv_file,
-                    imu_writer,
-                    on_packet=self.state.update_imu,
-                    on_connection=lambda connected: self.state.set_connection(
-                        "imu", connected
+            if self.imu_receiver is not None:
+                self._imu_csv_file, imu_writer = self.imu_receiver.create_csv_logger(self.imu_log_dir)
+                self._imu_server = await serve(
+                    lambda websocket: self.imu_receiver.handle_client(
+                        websocket, self._imu_csv_file, imu_writer,
+                        on_packet=self.state.update_imu,
+                        on_connection=lambda connected: self.state.set_connection("imu", connected),
+                        on_connect=lambda: self.state.can_accept_connection("imu"),
                     ),
-                ),
-                self.imu_host,
-                self.imu_port,
-                max_size=64 * 1024,
-                ping_interval=20,
-                ping_timeout=20,
-            )
-            self._gps_server = await serve(
-                lambda websocket: self._gps_receiver.handle(
-                    websocket,
-                    on_packet=lambda fix: self.state.update_gps(asdict(fix)),
-                    on_connection=lambda connected: self.state.set_connection(
-                        "gps", connected
-                    ),
-                ),
-                self.gps_host,
-                self.gps_port,
-                ping_interval=20,
-                ping_timeout=20,
-            )
-        except BaseException:
-            await self.close()
+                    self.imu_host, self.imu_port, max_size=64 * 1024,
+                    ping_interval=20, ping_timeout=20,
+                )
+                self.state.set_receiver_status("imu", "listening")
+            if self.gps_receiver_module is not None:
+                self._gps_receiver = self.gps_receiver_module.GPSReceiver(self.gps_log_dir)
+                self._gps_receiver.open_log()
+                if callable(getattr(self._gps_receiver, "start", None)):
+                    await self._gps_receiver.start(
+                        on_packet=lambda packet: self.state.update_gps(packet),
+                        on_connection=lambda connected: self.state.set_connection("gps", connected),
+                    )
+                else:
+                    self._gps_server = await serve(
+                        self._handle_gps_client,
+                        self.gps_host, self.gps_port, ping_interval=20, ping_timeout=20,
+                    )
+                self.state.set_receiver_status("gps", "listening")
+            self._started = True
+        except BaseException as exc:
+            try:
+                await self.close()
+            except Exception:
+                logger.exception("Telemetry startup rollback had cleanup failures")
+            message = f"{type(exc).__name__}: {exc}"
+            for name, configured in (("imu", self.imu_receiver), ("gps", self.gps_receiver_module)):
+                if configured is not None:
+                    self.state.set_receiver_status(name, "error", message)
             raise
 
+    async def _handle_gps_client(self, websocket) -> None:
+        if not self.state.can_accept_connection("gps"):
+            logger.warning("Rejecting concurrent GPS client: %s", websocket.remote_address)
+            await websocket.close(code=1013, reason="GPS receiver already has a client")
+            return
+        self.state.set_connection("gps", True)
+
+        def publish_fix(fix: Any) -> None:
+            packet = asdict(fix) if is_dataclass(fix) else fix
+            if not self.state.update_gps(packet):
+                logger.warning("GPS receiver produced an invalid or no-fix update")
+
+        try:
+            await self._gps_receiver.handle(
+                websocket,
+                on_packet=publish_fix,
+                on_connection=lambda _connected: None,
+            )
+        finally:
+            self.state.set_connection("gps", False)
+
     async def close(self) -> None:
-        servers = (self._gps_server, self._imu_server)
-        self._gps_server = None
-        self._imu_server = None
-        for server in servers:
-            if server is not None:
-                server.close()
-        for server in servers:
-            if server is not None:
-                await server.wait_closed()
-        if self._gps_receiver is not None:
-            self._gps_receiver.close()
-            self._gps_receiver = None
-        if self._imu_csv_file is not None:
-            self._imu_csv_file.close()
-            self._imu_csv_file = None
+        async with self._close_lock:
+            errors: dict[str, list[str]] = {"gps": [], "imu": []}
+            servers = (("gps", self._gps_server), ("imu", self._imu_server))
+            for name, server in servers:
+                if server is not None:
+                    try:
+                        server.close()
+                    except Exception as exc:
+                        errors[name].append(f"server close: {type(exc).__name__}: {exc}")
+            for name, server in servers:
+                if server is not None:
+                    try:
+                        await server.wait_closed()
+                    except Exception as exc:
+                        errors[name].append(f"server wait: {type(exc).__name__}: {exc}")
+                    else:
+                        if name == "gps":
+                            self._gps_server = None
+                        else:
+                            self._imu_server = None
+            receiver = self._gps_receiver
+            if receiver is not None:
+                try:
+                    if callable(getattr(receiver, "start", None)):
+                        await asyncio.to_thread(receiver.close)
+                    else:
+                        receiver.close()
+                    self._gps_receiver = None
+                except Exception as exc:
+                    errors["gps"].append(f"receiver close: {type(exc).__name__}: {exc}")
+            csv_file = self._imu_csv_file
+            if csv_file is not None:
+                try:
+                    csv_file.flush()
+                except Exception as exc:
+                    errors["imu"].append(f"CSV flush: {type(exc).__name__}: {exc}")
+                try:
+                    csv_file.close()
+                    self._imu_csv_file = None
+                except Exception as exc:
+                    errors["imu"].append(f"CSV close: {type(exc).__name__}: {exc}")
+            self._started = any((self._gps_server, self._imu_server,
+                                 self._gps_receiver, self._imu_csv_file))
+            for name, configured in (("imu", self.imu_receiver), ("gps", self.gps_receiver_module)):
+                detail = "; ".join(errors[name])
+                self.state.set_receiver_status(name, "error" if detail and configured else "stopped")
+                if detail:
+                    self.state.set_receiver_status(name, "error", detail)
+            failures = [f"{name}: {detail}" for name, items in errors.items()
+                        if (detail := "; ".join(items))]
+            if failures:
+                raise RuntimeError("telemetry cleanup failures: " + "; ".join(failures))
 
     async def serve_forever(self) -> None:
         await self.start()

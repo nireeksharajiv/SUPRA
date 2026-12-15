@@ -41,11 +41,18 @@ class IntegrationState:
             "health": "starting",
             "components": {
                 name: {"status": "starting", "error": None}
-                for name in ("imu", "camera", "aruco", "pose", "ml")
+                for name in ("imu", "gps", "camera", "aruco", "pose", "ml")
             },
             "imu": {
                 "enabled": False, "connected": False, "fresh": False,
                 "last_packet_age_ms": None, "telemetry": None,
+            },
+            "gps": {
+                "receiver_status": "unavailable", "connection_status": "disconnected",
+                "status": "unavailable", "available": False, "fix_valid": False,
+                "latest": None, "last_update_timestamp_utc": None,
+                "data_age_seconds": None, "packet_fresh": False,
+                "is_fresh": False, "is_stale": True,
             },
             "camera": {
                 "enabled": False, "connected": False, "stream_state": "IDLE",

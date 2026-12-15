@@ -15,6 +15,8 @@ from typing import Any, Callable
 
 from supra_core.integration.state import IntegrationState
 from supra_core.telemetry.imu_service import IMUTelemetryService
+from supra_core.telemetry.service import TelemetryService
+from supra_core.telemetry.state import TelemetryState
 
 ROOT = Path(__file__).resolve().parents[2]
 logger = logging.getLogger("supra.integration")
@@ -48,10 +50,20 @@ class SupraRuntime:
         inference_interval: float = 1.0,
         imu_host: str = "0.0.0.0",
         imu_port: int = 8765,
+        imu_stale_after_seconds: float = 1.0,
+        imu_log_dir: str | Path = ROOT / "data" / "logs" / "imu",
+        imu_startup_timeout_seconds: float = 5.0,
         camera_frame_stale_after_seconds: float = 1.0,
         aruco_stale_after_seconds: float = 1.0,
         pose_stale_after_seconds: float = 1.0,
         imu_shutdown_timeout_seconds: float = 5.0,
+        enable_gps: bool = False,
+        gps_receiver_module: Any | None = None,
+        gps_host: str = "0.0.0.0",
+        gps_port: int = 8766,
+        gps_log_dir: str | Path = ROOT / "data" / "logs" / "gps",
+        gps_stale_after_seconds: float = 30.0,
+        gps_shutdown_timeout_seconds: float = 5.0,
         reader_factory: Callable[..., Any] | None = None,
         detector_factory: Callable[..., Any] | None = None,
         camera_model_factory: Callable[..., Any] | None = None,
@@ -62,6 +74,16 @@ class SupraRuntime:
         self.enable_imu = enable_imu
         self.enable_camera = enable_camera
         self.enable_ml = enable_ml
+        self.enable_gps = enable_gps or gps_receiver_module is not None
+        self.gps_receiver_module = gps_receiver_module
+        self.gps_host, self.gps_port = gps_host, gps_port
+        self.gps_log_dir = Path(gps_log_dir)
+        for name, port in (("imu_port", imu_port), ("gps_port", gps_port)):
+            if isinstance(port, bool) or not isinstance(port, int) or not 0 <= port <= 65535:
+                raise ValueError(f"{name} must be an integer between 0 and 65535")
+        for name, host in (("imu_host", imu_host), ("gps_host", gps_host)):
+            if not isinstance(host, str) or not host.strip():
+                raise ValueError(f"{name} must be a non-empty string")
         self.stream_config = Path(stream_config)
         self.camera_url = camera_url
         self.calibration_path = Path(calibration_path) if calibration_path else None
@@ -70,12 +92,30 @@ class SupraRuntime:
         self.marker_size_m = marker_size_m
         self.inference_interval = inference_interval
         self.imu_host, self.imu_port = imu_host, imu_port
+        self.imu_log_dir = Path(imu_log_dir)
+        if isinstance(imu_stale_after_seconds, bool) \
+                or not isinstance(imu_stale_after_seconds, (int, float)) \
+                or not math.isfinite(imu_stale_after_seconds) or imu_stale_after_seconds <= 0:
+            raise ValueError("imu_stale_after_seconds must be a positive finite number")
+        self.imu_stale_after_seconds = float(imu_stale_after_seconds)
+        if isinstance(imu_startup_timeout_seconds, bool) \
+                or not isinstance(imu_startup_timeout_seconds, (int, float)) \
+                or not math.isfinite(imu_startup_timeout_seconds) \
+                or imu_startup_timeout_seconds <= 0:
+            raise ValueError("imu_startup_timeout_seconds must be a positive finite number")
+        self.imu_startup_timeout_seconds = float(imu_startup_timeout_seconds)
         if isinstance(imu_shutdown_timeout_seconds, bool) \
                 or not isinstance(imu_shutdown_timeout_seconds, (int, float)) \
                 or not math.isfinite(imu_shutdown_timeout_seconds) \
                 or imu_shutdown_timeout_seconds <= 0:
             raise ValueError("imu_shutdown_timeout_seconds must be a positive finite number")
         self.imu_shutdown_timeout_seconds = float(imu_shutdown_timeout_seconds)
+        if isinstance(gps_shutdown_timeout_seconds, bool) \
+                or not isinstance(gps_shutdown_timeout_seconds, (int, float)) \
+                or not math.isfinite(gps_shutdown_timeout_seconds) \
+                or gps_shutdown_timeout_seconds <= 0:
+            raise ValueError("gps_shutdown_timeout_seconds must be a positive finite number")
+        self.gps_shutdown_timeout_seconds = float(gps_shutdown_timeout_seconds)
         self.reader_factory, self.detector_factory = reader_factory, detector_factory
         self.camera_model_factory = camera_model_factory
         self.pose_estimator_factory = pose_estimator_factory
@@ -86,6 +126,17 @@ class SupraRuntime:
             aruco_stale_after_seconds=aruco_stale_after_seconds,
             pose_stale_after_seconds=pose_stale_after_seconds,
         )
+        self.telemetry_state = TelemetryState(
+            gps_stale_after_seconds=gps_stale_after_seconds,
+            imu_stale_after_seconds=self.imu_stale_after_seconds,
+        )
+        self.telemetry_state.set_receiver_status("imu", "unavailable")
+        self.telemetry_state.set_receiver_status(
+            "gps", "unavailable" if self.enable_gps and gps_receiver_module is None else
+            "disabled" if not self.enable_gps else "starting",
+        )
+        self.telemetry_service: TelemetryService | None = None
+        self._gps_close_task: asyncio.Task | None = None
         self.imu_service: IMUTelemetryService | None = None
         self.reader = None
         self.detector = None
@@ -117,6 +168,11 @@ class SupraRuntime:
             "telemetry": None,
         }, enabled=self.enable_imu)
         self.state.set_component("imu", "starting" if self.enable_imu else "disabled")
+        self.state.set_component(
+            "gps", "starting" if self.enable_gps and self.gps_receiver_module is not None else
+            "unavailable" if self.enable_gps else "disabled",
+            error="GPS receiver module is not configured" if self.enable_gps and self.gps_receiver_module is None else None,
+        )
         self.state.set_component("camera", "starting" if self.enable_camera else "disabled")
         self.state.set_component("aruco", "starting" if self.enable_camera else "disabled")
         self.state.set_component("pose", "starting" if self.enable_camera else "disabled")
@@ -125,21 +181,90 @@ class SupraRuntime:
         if self.enable_imu:
             try:
                 # This is the one shared service instance passed into the receiver.
-                self.imu_service = IMUTelemetryService()
+                self.imu_service = IMUTelemetryService(
+                    stale_after_seconds=self.imu_stale_after_seconds,
+                )
                 from tools.imu_receiver import serve_receiver
 
                 self._imu_stop = asyncio.Event()
+                ready_event = asyncio.Event()
                 self._imu_task = asyncio.create_task(
                     serve_receiver(self.imu_service, self.imu_host, self.imu_port,
-                                   self._imu_stop),
+                                   self._imu_stop,
+                                   on_packet=self._publish_imu_packet,
+                                   on_connection=lambda connected: self.telemetry_state.set_connection(
+                                       "imu", connected
+                                   ),
+                                   on_connect=lambda: self.telemetry_state.can_accept_connection("imu"),
+                                   on_listening=self._imu_listening,
+                                   log_dir=self.imu_log_dir,
+                                   ready_event=ready_event),
                     name="supra-imu-websocket",
                 )
                 self._imu_task.add_done_callback(self._imu_finished)
-                self.state.set_component("imu", "running", details={"port": self.imu_port})
+                ready_waiter = asyncio.create_task(ready_event.wait())
+                try:
+                    done, _ = await asyncio.wait(
+                        (self._imu_task, ready_waiter),
+                        timeout=self.imu_startup_timeout_seconds,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if self._imu_task in done:
+                        self._imu_task.result()
+                        raise RuntimeError("IMU receiver stopped before it became ready")
+                    elif ready_waiter in done:
+                        self.state.set_component("imu", "running", details={"port": self.imu_port})
+                    else:
+                        self._imu_stop.set()
+                        try:
+                            await asyncio.wait_for(
+                                asyncio.shield(self._imu_task),
+                                timeout=self.imu_shutdown_timeout_seconds,
+                            )
+                        except asyncio.TimeoutError:
+                            logger.error("IMU receiver remained active after startup timed out")
+                        raise TimeoutError(
+                            f"IMU receiver did not become ready within "
+                            f"{self.imu_startup_timeout_seconds:g}s"
+                        )
+                finally:
+                    if not ready_waiter.done():
+                        ready_waiter.cancel()
+                        try:
+                            await ready_waiter
+                        except asyncio.CancelledError:
+                            pass
                 logger.info("IMU receiver starting on %s:%d", self.imu_host, self.imu_port)
             except Exception as exc:
                 self.state.set_component("imu", "error", f"{type(exc).__name__}: {exc}")
+                self.telemetry_state.set_receiver_status("imu", "error", f"{type(exc).__name__}: {exc}")
                 logger.exception("IMU component failed to start")
+        else:
+            self.telemetry_state.set_receiver_status("imu", "disabled")
+
+        if self.enable_gps and self.gps_receiver_module is not None:
+            try:
+                self.telemetry_service = TelemetryService(
+                    gps_receiver_module=self.gps_receiver_module,
+                    gps_host=self.gps_host,
+                    gps_port=self.gps_port,
+                    gps_log_dir=self.gps_log_dir,
+                    state=self.telemetry_state,
+                )
+                await self.telemetry_service.start()
+                serial_receiver = callable(getattr(self.gps_receiver_module.GPSReceiver, "start", None))
+                self.state.set_component("gps", "running", details={
+                    "transport": "serial" if serial_receiver else "websocket",
+                    "port": None if serial_receiver else self.gps_port,
+                    "receiver_status": "listening",
+                })
+            except Exception as exc:
+                message = f"{type(exc).__name__}: {exc}"
+                self.telemetry_state.set_receiver_status("gps", "error", message)
+                self.state.set_component("gps", "error", message)
+                logger.exception("GPS component failed to start; other services continue")
+        elif self.enable_gps:
+            self.telemetry_state.set_receiver_status("gps", "unavailable", "GPS receiver module is not configured")
 
         if self.enable_camera:
             self._start_camera()
@@ -155,12 +280,22 @@ class SupraRuntime:
 
     def _imu_finished(self, task: asyncio.Task) -> None:
         if task.cancelled():
+            self.telemetry_state.set_receiver_status("imu", "error", "IMU receiver task was cancelled")
             return
         error = task.exception()
         if error is not None:
             message = f"{type(error).__name__}: {error}"
+            self.telemetry_state.set_receiver_status("imu", "error", message)
             self.state.set_component("imu", "error", message)
             logger.error("IMU receiver stopped: %s", message)
+
+    def _imu_listening(self) -> None:
+        self.telemetry_state.set_receiver_status("imu", "listening")
+        self.state.set_component("imu", "running", details={"port": self.imu_port})
+
+    def _publish_imu_packet(self, packet: dict[str, Any]) -> None:
+        calibrated = self.imu_service.get_snapshot() if self.imu_service is not None else None
+        self.telemetry_state.update_imu(packet, calibrated=calibrated)
 
     def _start_camera(self) -> None:
         reader_start_attempted = False
@@ -487,6 +622,38 @@ class SupraRuntime:
                     self.state.set_component(component, "error", message)
                     logger.exception("%s shutdown failed", name)
 
+            if self.telemetry_service is not None:
+                if self._gps_close_task is None or self._gps_close_task.done():
+                    self._gps_close_task = asyncio.create_task(self.telemetry_service.close())
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(self._gps_close_task),
+                        timeout=self.gps_shutdown_timeout_seconds,
+                    )
+                    self.telemetry_service = None
+                    self._gps_close_task = None
+                except asyncio.TimeoutError:
+                    unconfirmed.add("gps")
+                    message = f"shutdown: TimeoutError: GPS service did not stop within " \
+                        f"{self.gps_shutdown_timeout_seconds:g}s"
+                    self._shutdown_errors["gps"] = message
+                    self.state.set_component("gps", "error", message)
+                    logger.error(message)
+                except asyncio.CancelledError:
+                    if asyncio.current_task() and asyncio.current_task().cancelling():
+                        raise
+                    unconfirmed.add("gps")
+                    message = "shutdown: CancelledError: GPS service close task was cancelled"
+                    self._shutdown_errors["gps"] = message
+                    self.state.set_component("gps", "error", message)
+                    logger.error(message)
+                except Exception as exc:
+                    unconfirmed.add("gps")
+                    message = f"shutdown: {type(exc).__name__}: {exc}"
+                    self._shutdown_errors["gps"] = message
+                    self.state.set_component("gps", "error", message)
+                    logger.exception("GPS service shutdown failed")
+
             if self._imu_stop is not None:
                 self._imu_stop.set()
             if self._imu_task is not None:
@@ -528,7 +695,7 @@ class SupraRuntime:
                     logger.error(message)
 
             current = self.state.get_system_snapshot()["components"]
-            for name in ("imu", "camera", "aruco", "pose", "ml"):
+            for name in ("imu", "gps", "camera", "aruco", "pose", "ml"):
                 component = current.get(name, {})
                 if name not in unconfirmed and name in self._shutdown_errors:
                     self._shutdown_errors.pop(name, None)
@@ -561,13 +728,56 @@ class SupraRuntime:
                 self.state.update_ml(None, f"{type(exc).__name__}: {exc}", enabled=True,
                                      model_type=self._ml_model_type, model_status="error",
                                      model_path=self._ml_model_path)
-        return self.state.get_system_snapshot()
+        snapshot = self.state.get_system_snapshot()
+        telemetry = self.telemetry_state.get_combined()
+        snapshot["gps"] = telemetry["gps"]
+        snapshot["imu"].update({
+            "raw": (telemetry["imu"]["latest"] or {}).get("raw"),
+            "calibrated": (telemetry["imu"]["latest"] or {}).get("calibrated"),
+            "fresh": telemetry["imu"]["is_fresh"],
+            "packet_fresh": telemetry["imu"]["packet_fresh"],
+            "connection_status": telemetry["imu"]["connection_status"],
+            "data_age_seconds": telemetry["imu"]["data_age_seconds"],
+            "telemetry_fresh": telemetry["imu"]["is_fresh"],
+            "telemetry_stale": telemetry["imu"]["is_stale"],
+            "device_timestamp_ns": (telemetry["imu"]["latest"] or {}).get("device_timestamp_ns"),
+            "receiver_timestamp_utc": (telemetry["imu"]["latest"] or {}).get("receiver_timestamp_utc"),
+        })
+        snapshot["components"]["gps"] = {
+            "status": snapshot["gps"]["status"], "error": snapshot["gps"]["error"],
+        }
+        return snapshot
 
     def get_imu_snapshot(self) -> dict[str, Any]:
-        if self.imu_service is None:
-            return {"enabled": self.enable_imu, "connected": False, "fresh": False,
-                    "last_packet_age_ms": None, "telemetry": None}
-        return {"enabled": self.enable_imu, **self.imu_service.get_snapshot()}
+        snapshot = (
+            self.imu_service.get_snapshot()
+            if self.imu_service is not None
+            else {
+                "connected": False, "fresh": False,
+                "last_packet_age_ms": None, "last_connected_at_utc": None,
+                "last_disconnected_at_utc": None, "telemetry": None,
+            }
+        )
+        snapshot = {"enabled": self.enable_imu, **snapshot}
+        telemetry = self.telemetry_state.get_imu_status()
+        latest = telemetry["latest"] or {}
+        snapshot.update({
+            "raw": latest.get("raw"),
+            "calibrated": latest.get("calibrated"),
+            "fresh": telemetry["is_fresh"],
+            "packet_fresh": telemetry["packet_fresh"],
+            "telemetry_fresh": telemetry["is_fresh"],
+            "telemetry_stale": telemetry["is_stale"],
+            "connection_status": telemetry["connection_status"],
+            "data_age_seconds": telemetry["data_age_seconds"],
+            "device_timestamp_ns": latest.get("device_timestamp_ns"),
+            "receiver_timestamp_utc": latest.get("receiver_timestamp_utc"),
+        })
+        return snapshot
+
+    def get_gps_snapshot(self) -> dict[str, Any]:
+        """Return GPS status and latest valid fix as a defensive copy."""
+        return self.telemetry_state.get_gps_status()
 
     def get_camera_status(self) -> dict[str, Any]:
         return self.get_system_snapshot()["camera"]
