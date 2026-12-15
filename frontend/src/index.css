@@ -1,0 +1,54 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    color-scheme: dark;
+    --supra-bg-main: #050a14;
+    --supra-bg-secondary: #0b1326;
+    --supra-bg-panel: #101d32;
+    --supra-accent-cyan: #00e5ff;
+    --supra-accent-blue: #2563eb;
+    --supra-text-primary: #eaf4ff;
+    --supra-text-secondary: #8295ad;
+  }
+
+  html,
+  body {
+    margin: 0;
+    min-height: 100%;
+    background-color: var(--supra-bg-main);
+    color: var(--supra-text-primary);
+    font-family:
+      Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI",
+      Roboto, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    overflow-x: hidden;
+  }
+}
+
+.supra-grid-bg {
+  background-image:
+    linear-gradient(to right, rgba(0, 229, 255, 0.035) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(0, 229, 255, 0.035) 1px, transparent 1px);
+  background-size: 36px 36px;
+}
+
+.supra-panel {
+  background: linear-gradient(
+    180deg,
+    rgba(16, 29, 50, 0.88) 0%,
+    rgba(11, 19, 38, 0.92) 100%
+  );
+  border: 1px solid rgba(0, 229, 255, 0.16);
+  box-shadow:
+    0 12px 30px -12px rgba(2, 6, 23, 0.8),
+    inset 0 1px 0 rgba(234, 244, 255, 0.04);
+  backdrop-filter: blur(12px);
+}
+
+/* Subtle dark telemetry scrollbars for bounded sub-lists */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(130, 149, 173, 0.35) rgba(5, 10, 20, 0.6);
+}

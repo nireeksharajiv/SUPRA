@@ -49,3 +49,14 @@ data/validation/imu/
 *.pth
 *.pt
 *.onnx
+
+# Frontend dependencies, build output, and local env
+node_modules/
+frontend/dist/
+.vite/
+.env*.local
+
+
+# Calibration backups and generated results
+*.json.backup
+data/calibration/results/

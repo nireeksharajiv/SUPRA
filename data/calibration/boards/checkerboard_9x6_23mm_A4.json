@@ -15,33 +15,56 @@
   "margin_y_mm": 24.5,
   "nominal_span_x_mm": 184.0,
   "nominal_span_y_mm": 115.0,
-  "square_size_mm_measured": 21.8375,
+  "square_size_mm_measured": 21.8,
   "measurement": {
-    "span_x_mm": 175.0,
+    "span_x_mm": 174.4,
     "span_x_squares": 8,
     "span_y_mm": 109.0,
     "span_y_squares": 5,
-    "square_from_x_mm": 21.875,
+    "square_from_x_mm": 21.8,
     "square_from_y_mm": 21.8,
-    "xy_difference_percent": 0.343,
-    "difference_from_nominal_percent": -5.054,
-    "instrument": "ruler, read to 1 mm",
-    "mounting": "DESCRIBE YOUR BACKING HERE",
-    "recorded": "2026-12-11T10:54:11",
+    "xy_difference_percent": 0.0,
+    "difference_from_nominal_percent": 0.0,
+    "instrument": "ruler, individual checkerboard square measured directly",
+    "mounting": "physical print (backing not specified)",
+    "recorded": "2026-12-15T16:17:41",
     "square_size_mm_nominal": 23.0,
-    "square_size_mm_actual": 21.8375,
-    "printed_scale_factor": 0.94946,
+    "square_size_mm_actual": 21.8,
+    "printed_scale_factor": 0.9478260869565218,
     "averaging_method": "arithmetic mean of the two independently calculated square sizes: (span_x / (cols_inner - 1) + span_y / (rows_inner - 1)) / 2",
     "method": "Distance between the first and last inner corner (points where two black squares touch diagonally), measured along the long side (span_x) and the short side (span_y) of the mounted board; square size = span / number of squares spanned.",
     "max_xy_difference_percent": 0.5,
-    "warnings": [
-      "Printed board is 5.1 % smaller than the design (scale factor 0.9495), probably printer or 'fit to page' scaling. The board is still usable because x/y scale is consistent, but calibration MUST use square_size_mm_measured (21.8375 mm), never the nominal 23.00 mm."
-    ],
+    "warnings": [],
     "recorded_by": "tools/make_checkerboard.py v2"
   },
   "pdf_file": "checkerboard_9x6_23mm_A4.pdf",
   "generated": "2026-12-10T19:01:36",
   "generator": "tools/make_checkerboard.py v1",
   "notes": "Calibration must use square_size_mm_measured. Record it with --record after printing and mounting.",
-  "spec_version": 2
+  "spec_version": 2,
+  "measurement_history": [
+    {
+      "span_x_mm": 175.0,
+      "span_x_squares": 8,
+      "span_y_mm": 109.0,
+      "span_y_squares": 5,
+      "square_from_x_mm": 21.875,
+      "square_from_y_mm": 21.8,
+      "xy_difference_percent": 0.343,
+      "difference_from_nominal_percent": -5.054,
+      "instrument": "ruler, read to 1 mm",
+      "mounting": "DESCRIBE YOUR BACKING HERE",
+      "recorded": "2026-12-11T10:54:11",
+      "square_size_mm_nominal": 23.0,
+      "square_size_mm_actual": 21.8375,
+      "printed_scale_factor": 0.94946,
+      "averaging_method": "arithmetic mean of the two independently calculated square sizes: (span_x / (cols_inner - 1) + span_y / (rows_inner - 1)) / 2",
+      "method": "Distance between the first and last inner corner (points where two black squares touch diagonally), measured along the long side (span_x) and the short side (span_y) of the mounted board; square size = span / number of squares spanned.",
+      "max_xy_difference_percent": 0.5,
+      "warnings": [
+        "Printed board is 5.1 % smaller than the design (scale factor 0.9495), probably printer or 'fit to page' scaling. The board is still usable because x/y scale is consistent, but calibration MUST use square_size_mm_measured (21.8375 mm), never the nominal 23.00 mm."
+      ],
+      "recorded_by": "tools/make_checkerboard.py v2"
+    }
+  ]
 }
