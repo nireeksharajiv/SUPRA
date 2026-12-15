@@ -1,8 +1,6 @@
-import { useCallback } from 'react'
-import { Compass, Info } from 'lucide-react'
-import { fetchImuHistory } from '../../api/endpoints'
-import { usePolling } from '../../hooks/usePolling'
+import { AlertTriangle, Compass, Info } from 'lucide-react'
 import type {
+  ImuHistoryResponse,
   ImuLatestResponse,
   ImuPacketSnapshot,
   ImuStatusResponse,
@@ -10,13 +8,18 @@ import type {
 } from '../../types/api'
 import { DashboardPanel } from '../common/DashboardPanel'
 import { StatusBadge } from '../common/StatusBadge'
-import { deriveImuStatus, formatIsoTimestamp } from '../common/statusHelpers'
+import { deriveImuStatus, formatIsoTimestamp, latestIsoTimestamp } from '../common/statusHelpers'
 
 export interface ImuTelemetryPanelProps {
   imuStatus: ImuStatusResponse | null
   imuStatusError: string | null
+  imuStatusUpdatedAt?: string | null
   imuLatest: ImuLatestResponse | null
   imuLatestError: string | null
+  imuLatestUpdatedAt?: string | null
+  imuHistory?: ImuHistoryResponse | null
+  imuHistoryError?: string | null
+  imuHistoryUpdatedAt?: string | null
 }
 
 const AXIS_COLORS = ['#00E5FF', '#38BDF8', '#F59E0B'] as const
@@ -27,6 +30,7 @@ interface TriAxisSparklineProps {
   unit: string
   samples: ImuPacketSnapshot[]
   accessor: (packet: ImuPacketSnapshot) => ImuVectorReading
+  emptyMessage?: string
 }
 
 function buildPolylinePoints(
@@ -52,14 +56,25 @@ function buildPolylinePoints(
     .join(' ')
 }
 
-function TriAxisSparkline({ title, unit, samples, accessor }: TriAxisSparklineProps) {
+function TriAxisSparkline({
+  title,
+  unit,
+  samples,
+  accessor,
+  emptyMessage = 'Awaiting live /ws/telemetry samples',
+}: TriAxisSparklineProps) {
   const width = 280
   const height = 74
 
   const series: [number[], number[], number[]] = [[], [], []]
   for (const sample of samples) {
     const vec = accessor(sample).values
-    if (vec.length >= 3) {
+    if (
+      vec.length >= 3 &&
+      Number.isFinite(vec[0]) &&
+      Number.isFinite(vec[1]) &&
+      Number.isFinite(vec[2])
+    ) {
       series[0].push(vec[0])
       series[1].push(vec[1])
       series[2].push(vec[2])
@@ -129,8 +144,8 @@ function TriAxisSparkline({ title, unit, samples, accessor }: TriAxisSparklinePr
           ))}
         </svg>
       ) : (
-        <div className="flex h-[74px] items-center justify-center rounded border border-dashed border-slate-800 text-[11px] text-[#8295AD]">
-          Awaiting live /ws/telemetry samples
+        <div className="flex h-[74px] items-center justify-center rounded border border-dashed border-slate-800 px-2 text-center text-[11px] text-[#8295AD]">
+          {emptyMessage}
         </div>
       )}
     </div>
@@ -188,27 +203,35 @@ function SensorTripletCard({ label, unit, reading }: SensorTripletCardProps) {
 export function ImuTelemetryPanel({
   imuStatus,
   imuStatusError,
+  imuStatusUpdatedAt = null,
   imuLatest,
   imuLatestError,
+  imuLatestUpdatedAt = null,
+  imuHistory = null,
+  imuHistoryError = null,
+  imuHistoryUpdatedAt = null,
 }: ImuTelemetryPanelProps) {
   const imuIndicator = deriveImuStatus(imuStatus, imuStatusError)
-  const shouldPollHistory = Boolean(
-    imuStatus?.connected || (imuStatus?.packets_accepted ?? 0) > 0,
-  )
-
-  const historyFetcher = useCallback(
-    (signal: AbortSignal) => fetchImuHistory(40, { signal }),
-    [],
-  )
-
-  const imuHistory = usePolling({
-    fetcher: historyFetcher,
-    intervalMs: 1_000,
-    enabled: shouldPollHistory,
-  })
+  const fetchError = imuStatusError ?? imuLatestError ?? imuHistoryError
 
   const latestPacket = imuLatest?.has_telemetry ? imuLatest.latest : null
-  const samples = imuHistory.data?.items ?? (latestPacket ? [latestPacket] : [])
+  const samples = imuHistory?.items ?? (latestPacket ? [latestPacket] : [])
+  const latestPollAt = latestIsoTimestamp([
+    imuStatusUpdatedAt,
+    imuLatestUpdatedAt,
+    imuHistoryUpdatedAt,
+  ])
+  const lastPacketAt = imuStatus?.last_packet_at_utc ?? latestPacket?.received_at_utc ?? null
+  const isSensorConnected = Boolean(!imuStatusError && imuStatus?.connected)
+
+  let traceEmptyMessage = 'Awaiting live /ws/telemetry samples'
+  if (imuHistoryError && samples.length === 0) {
+    traceEmptyMessage = 'History unavailable (backend unreachable)'
+  } else if (samples.length === 1) {
+    traceEmptyMessage = 'Waiting for at least 2 packets for trace'
+  } else if (imuStatus && !imuStatus.connected && samples.length === 0) {
+    traceEmptyMessage = 'No buffered IMU history'
+  }
 
   return (
     <DashboardPanel
@@ -230,13 +253,52 @@ export function ImuTelemetryPanel({
         <span>
           <strong className="font-semibold text-amber-300">RAW SENSOR FRAME ONLY:</strong>{' '}
           {imuStatus?.note ??
+            imuLatest?.note ??
+            imuHistory?.note ??
             'Raw accelerometer, gyroscope, and magnetometer values do NOT provide fused UAV attitude or global positioning.'}
         </span>
       </div>
 
-      {imuStatusError || imuLatestError || imuStatus?.last_error ? (
-        <div className="mb-3 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
-          {imuStatusError ?? imuLatestError ?? imuStatus?.last_error}
+      {fetchError ? (
+        <div
+          role="alert"
+          className="mb-3 flex items-start gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200"
+        >
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+          <div>
+            <p className="font-semibold">IMU telemetry backend unreachable</p>
+            <p className="mt-0.5 text-[11px] text-rose-200/85">
+              {fetchError}
+              {latestPacket ? ' · Showing last cached reading below (may be stale).' : ''}
+            </p>
+          </div>
+        </div>
+      ) : null}
+
+      {!fetchError && imuStatus?.last_error ? (
+        <div
+          role="alert"
+          className="mb-3 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200"
+        >
+          {imuStatus.last_error}
+        </div>
+      ) : null}
+
+      {!fetchError && !latestPacket ? (
+        <div className="mb-3 rounded-lg border border-dashed border-slate-700/70 bg-[#050A14]/45 px-3 py-2 text-xs text-[#8295AD]">
+          {isSensorConnected
+            ? 'WebSocket sensor client connected — waiting for first valid IMU packet.'
+            : 'No IMU telemetry received yet. Connect an Android IMU client to /ws/telemetry.'}
+        </div>
+      ) : null}
+
+      {!fetchError && !isSensorConnected && latestPacket ? (
+        <div className="mb-3 rounded-lg border border-slate-700/70 bg-[#050A14]/55 px-3 py-2 text-[11px] text-[#8295AD]">
+          Sensor disconnected — showing last received packet ({formatIsoTimestamp(lastPacketAt)}
+          {imuStatus?.last_disconnected_at_utc
+            ? ` · disconnected at ${formatIsoTimestamp(imuStatus.last_disconnected_at_utc)}`
+            : ''}
+          ).
         </div>
       ) : null}
 
@@ -298,29 +360,68 @@ export function ImuTelemetryPanel({
       </div>
 
       {/* Lightweight SVG Sparklines */}
-      <div className="mt-3 grid grid-cols-1 gap-2.5 md:grid-cols-2">
+      <div className="mt-3 grid grid-cols-1 gap-2.5 md:grid-cols-3">
         <TriAxisSparkline
           title="Accelerometer Trace"
           unit="m/s²"
           samples={samples}
           accessor={(pkt) => pkt.accelerometer}
+          emptyMessage={traceEmptyMessage}
         />
         <TriAxisSparkline
           title="Gyroscope Trace"
           unit="rad/s"
           samples={samples}
           accessor={(pkt) => pkt.gyroscope}
+          emptyMessage={traceEmptyMessage}
+        />
+        <TriAxisSparkline
+          title="Magnetometer Trace"
+          unit="µT"
+          samples={samples}
+          accessor={(pkt) => pkt.magnetometer}
+          emptyMessage={traceEmptyMessage}
         />
       </div>
 
       {/* Footer metadata */}
-      <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#8295AD]">
-        <span>
-          Last packet:{' '}
-          <span className="font-mono text-[#EAF4FF]">
-            {formatIsoTimestamp(imuStatus?.last_packet_at_utc)}
+      <div className="mt-2.5 flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-[11px] text-[#8295AD]">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+          <span>
+            Sensor:{' '}
+            <span className="font-mono text-[#EAF4FF]">
+              {imuStatusError
+                ? 'Backend unreachable'
+                : imuStatus
+                  ? imuStatus.connected
+                    ? `Connected (${imuStatus.active_clients})`
+                    : 'Disconnected'
+                  : '--'}
+            </span>
           </span>
-        </span>
+          <span>
+            Last packet:{' '}
+            <span className="font-mono text-[#EAF4FF]">
+              {formatIsoTimestamp(lastPacketAt)}
+            </span>
+          </span>
+          <span>
+            Updated:{' '}
+            <span className="font-mono text-[#EAF4FF]">
+              {formatIsoTimestamp(latestPollAt)}
+            </span>
+          </span>
+          <span>
+            History:{' '}
+            <span className="font-mono text-[#EAF4FF]">
+              {imuHistory
+                ? `${imuHistory.returned_count} / ${imuHistory.total_buffered}`
+                : imuStatus
+                  ? `${imuStatus.history_size} / ${imuStatus.history_capacity}`
+                  : '--'}
+            </span>
+          </span>
+        </div>
         <span>
           CSV Log:{' '}
           <span className="font-mono text-[#EAF4FF]">

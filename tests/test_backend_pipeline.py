@@ -708,6 +708,59 @@ class TestBackendPipeline(unittest.TestCase):
             self.assertEqual(r500.status_code, 500)
             self.assertEqual(r500.json(), {"detail": "Internal server error."})
 
+    def test_16_pipeline_config_snapshot_synchronization_across_start_status_and_stop(self) -> None:
+        self._write_config({"stream_url": "http://10.200.4.79:8080/video"})
+        _write_intrinsics(self.results_dir, "run_sync", quality_status="PASS", rms=0.22)
+        pose_jpeg = _projected_pose_jpeg(marker_id=3, size=(1280, 720), side_m=0.095)
+        app = self._make_app(frames=[pose_jpeg])
+
+        start_payload = {
+            "calibration_run_id": "run_sync",
+            "allow_provisional": False,
+            "dictionary": "DICT_4X4_50",
+            "marker_size_m": 0.095,
+            "ml_mode": "none",
+            "ml_interval_s": 1.0,
+            "ml_threshold": None,
+            "record_pose_csv": True,
+        }
+
+        with TestClient(app) as client:
+            started = client.post("/api/pipeline/start", json=start_payload)
+            self.assertEqual(started.status_code, 200)
+            start_body = started.json()
+            self.assertEqual(start_body["status"], "running")
+            self.assertEqual(start_body["config"]["calibration_run_id"], "run_sync")
+            self.assertTrue(start_body["config"]["record_pose_csv"])
+            self.assertIsNotNone(start_body["config"]["pose_csv_path"])
+            self.assertEqual(start_body["config"]["marker_size_m"], 0.095)
+            self.assertEqual(start_body["config"]["dictionary"], "DICT_4X4_50")
+            self.assertEqual(start_body["config"]["ml_mode"], "none")
+
+            self.assertTrue(
+                _wait_until(
+                    lambda: len(client.get("/api/pipeline/status").json()["pose"]["current_poses"]) > 0
+                )
+            )
+            polled = client.get("/api/pipeline/status").json()
+            self.assertEqual(polled["status"], "running")
+            self.assertEqual(polled["pose"]["calibration_run_id"], "run_sync")
+            self.assertTrue(polled["pose"]["calibration_accepted"])
+            self.assertEqual(polled["config"]["calibration_run_id"], "run_sync")
+            self.assertTrue(polled["config"]["record_pose_csv"])
+            self.assertEqual(polled["config"]["pose_csv_path"], start_body["config"]["pose_csv_path"])
+
+            stopped = client.post("/api/pipeline/stop")
+            self.assertEqual(stopped.status_code, 200)
+            self.assertEqual(stopped.json()["status"], "idle")
+
+            idle_status = client.get("/api/pipeline/status").json()
+            self.assertEqual(idle_status["status"], "idle")
+            self.assertFalse(idle_status["running"])
+            self.assertFalse(idle_status["pose"]["enabled"])
+            self.assertEqual(idle_status["config"]["calibration_run_id"], "run_sync")
+            self.assertTrue(idle_status["config"]["record_pose_csv"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -139,8 +139,12 @@ export function deriveImuStatus(
   imuStatus: ImuStatusResponse | null,
   error: string | null,
 ): DerivedStatusIndicator {
-  if (error && !imuStatus) {
-    return { label: 'UNREACHABLE', tone: 'error', detail: error }
+  if (error) {
+    return {
+      label: 'UNREACHABLE',
+      tone: 'error',
+      detail: imuStatus ? `${error} (cached status may be stale)` : error,
+    }
   }
   if (!imuStatus) {
     return { label: 'UNKNOWN', tone: 'neutral', detail: 'Awaiting IMU service status' }

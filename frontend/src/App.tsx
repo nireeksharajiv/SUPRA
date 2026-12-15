@@ -1,6 +1,14 @@
-import { useState } from 'react'
+import { useCallback, useState } from 'react'
 import { latestIsoTimestamp } from './components/common/statusHelpers'
 import { PipelineControlsPanel } from './components/controls/PipelineControlsPanel'
+import {
+  applyUserControlsEdit,
+  createInitialPipelineSyncState,
+  reconcileControlsWithPipeline,
+  type PipelineControlsState,
+  type PipelineSyncState,
+} from './components/controls/pipelineConfigSync'
+import type { PipelineStatusResponse } from './types/api'
 import { BottomStatusStrip } from './components/layout/BottomStatusStrip'
 import { TopCommandBar } from './components/layout/TopCommandBar'
 import { ArucoDetectionPanel } from './components/telemetry/ArucoDetectionPanel'
@@ -12,9 +20,42 @@ import { useSupraDashboard } from './hooks/useSupraDashboard'
 
 function App() {
   const dashboard = useSupraDashboard()
-  const [selectedCalibrationRunId, setSelectedCalibrationRunId] = useState('')
+  const [syncState, setSyncState] = useState<PipelineSyncState>(createInitialPipelineSyncState)
+  const [lastPipelineSnapshot, setLastPipelineSnapshot] = useState<PipelineStatusResponse | null>(
+    null,
+  )
 
-  const pipelineStatus = dashboard.pipeline.data?.status ?? 'idle'
+  const pipelineData = dashboard.pipeline.data
+  if (pipelineData !== lastPipelineSnapshot) {
+    setLastPipelineSnapshot(pipelineData)
+    setSyncState((prev) => reconcileControlsWithPipeline(prev, pipelineData))
+  }
+
+  const controlsState = syncState.controls
+  const selectedCalibrationRunId = controlsState.calibrationRunId
+
+  const handleUpdateControls = useCallback(
+    (updater: (prev: PipelineControlsState) => PipelineControlsState) => {
+      setSyncState((prev) => {
+        const reconciled = reconcileControlsWithPipeline(prev, pipelineData)
+        return applyUserControlsEdit(reconciled, updater)
+      })
+    },
+    [pipelineData],
+  )
+
+  const handleSelectCalibrationRunId = useCallback(
+    (runId: string) => {
+      handleUpdateControls((prev) => ({
+        ...prev,
+        calibrationRunId: runId,
+        recordPoseCsv: runId.trim().length > 0 ? prev.recordPoseCsv : false,
+      }))
+    },
+    [handleUpdateControls],
+  )
+
+  const pipelineStatus = pipelineData?.status ?? 'idle'
   const canEditControls =
     !dashboard.isMutatingPipeline &&
     pipelineStatus !== 'running' &&
@@ -28,6 +69,7 @@ function App() {
     dashboard.pipeline.lastUpdatedAt,
     dashboard.imuStatus.lastUpdatedAt,
     dashboard.imuLatest.lastUpdatedAt,
+    dashboard.imuHistory.lastUpdatedAt,
   ])
 
   const isRefreshingAny =
@@ -35,7 +77,9 @@ function App() {
     dashboard.config.isRefreshing ||
     dashboard.calibrations.isRefreshing ||
     dashboard.pipeline.isRefreshing ||
-    dashboard.imuStatus.isRefreshing
+    dashboard.imuStatus.isRefreshing ||
+    dashboard.imuLatest.isRefreshing ||
+    dashboard.imuHistory.isRefreshing
 
   return (
     <div className="supra-grid-bg flex min-h-screen flex-col bg-[#050A14] text-[#EAF4FF]">
@@ -76,8 +120,9 @@ function App() {
               isStopping={dashboard.isStoppingPipeline}
               actionError={dashboard.pipelineActionError}
               onClearActionError={dashboard.clearPipelineActionError}
-              selectedCalibrationRunId={selectedCalibrationRunId}
-              onSelectCalibrationRunId={setSelectedCalibrationRunId}
+              controls={controlsState}
+              onUpdateControls={handleUpdateControls}
+              onSelectCalibrationRunId={handleSelectCalibrationRunId}
               onStartPipeline={dashboard.startPipeline}
               onStopPipeline={dashboard.stopPipeline}
             />
@@ -97,8 +142,13 @@ function App() {
           <ImuTelemetryPanel
             imuStatus={dashboard.imuStatus.data}
             imuStatusError={dashboard.imuStatus.error}
+            imuStatusUpdatedAt={dashboard.imuStatus.lastUpdatedAt}
             imuLatest={dashboard.imuLatest.data}
             imuLatestError={dashboard.imuLatest.error}
+            imuLatestUpdatedAt={dashboard.imuLatest.lastUpdatedAt}
+            imuHistory={dashboard.imuHistory.data}
+            imuHistoryError={dashboard.imuHistory.error}
+            imuHistoryUpdatedAt={dashboard.imuHistory.lastUpdatedAt}
           />
 
           <MlClassificationPanel
@@ -113,7 +163,7 @@ function App() {
             calibrationsLoading={dashboard.calibrations.isLoading}
             activeCalibrationRunId={dashboard.pipeline.data?.pose.calibration_run_id ?? null}
             selectedCalibrationRunId={selectedCalibrationRunId}
-            onSelectCalibrationRunId={setSelectedCalibrationRunId}
+            onSelectCalibrationRunId={handleSelectCalibrationRunId}
             canSelectRun={canEditControls}
           />
         </section>

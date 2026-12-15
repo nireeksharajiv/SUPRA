@@ -16,6 +16,10 @@ import type {
 import { DashboardPanel } from '../common/DashboardPanel'
 import { StatusBadge } from '../common/StatusBadge'
 import { derivePipelineStatus, formatIsoTimestamp } from '../common/statusHelpers'
+import {
+  buildPipelineStartPayload,
+  type PipelineControlsState,
+} from './pipelineConfigSync'
 
 const ARUCO_DICTIONARIES = [
   'DICT_4X4_50',
@@ -42,7 +46,8 @@ export interface PipelineControlsPanelProps {
   isStopping: boolean
   actionError: string | null
   onClearActionError: () => void
-  selectedCalibrationRunId: string
+  controls: PipelineControlsState
+  onUpdateControls: (updater: (prev: PipelineControlsState) => PipelineControlsState) => void
   onSelectCalibrationRunId: (runId: string) => void
   onStartPipeline: (payload: PipelineStartRequest) => Promise<PipelineStatusResponse | null>
   onStopPipeline: () => Promise<PipelineStatusResponse | null>
@@ -59,7 +64,8 @@ export function PipelineControlsPanel({
   isStopping,
   actionError,
   onClearActionError,
-  selectedCalibrationRunId,
+  controls,
+  onUpdateControls,
   onSelectCalibrationRunId,
   onStartPipeline,
   onStopPipeline,
@@ -73,73 +79,54 @@ export function PipelineControlsPanel({
   const markerSizeId = useId()
   const recordCsvId = useId()
 
-  const [allowProvisional, setAllowProvisional] = useState(false)
-  const [mlMode, setMlMode] = useState<MlMode>('none')
-  const [mlIntervalText, setMlIntervalText] = useState('1.0')
-  const [mlThresholdText, setMlThresholdText] = useState('')
-  const [dictionary, setDictionary] = useState<string>('DICT_4X4_50')
-  const [markerSizeText, setMarkerSizeText] = useState('0.095')
-  const [recordPoseCsv, setRecordPoseCsv] = useState(false)
   const [formValidationError, setFormValidationError] = useState<string | null>(null)
+
+  const {
+    calibrationRunId: selectedCalibrationRunId,
+    allowProvisional,
+    mlMode,
+    mlIntervalText,
+    mlThresholdText,
+    dictionary,
+    markerSizeText,
+    recordPoseCsv,
+  } = controls
 
   const pipelineStatus = pipeline?.status ?? 'idle'
   const pipelineIndicator = derivePipelineStatus(pipeline, pipelineError)
+  const isBackendUnreachable = Boolean(pipelineError && !pipeline)
   const isBusy = isStarting || isStopping
-  const canStart =
-    !isBusy && pipelineStatus !== 'running' && pipelineStatus !== 'starting' && pipelineStatus !== 'stopping'
+  const isActive =
+    pipelineStatus === 'running' || pipelineStatus === 'starting' || pipelineStatus === 'stopping'
+  const canStart = !isBusy && !isBackendUnreachable && pipeline !== null && !isActive
   const canStop =
-    !isBusy && (pipelineStatus === 'running' || pipelineStatus === 'starting' || pipelineStatus === 'error')
+    !isBusy &&
+    !isBackendUnreachable &&
+    (pipelineStatus === 'running' || pipelineStatus === 'starting' || pipelineStatus === 'error')
 
   const runs = calibrations?.runs ?? []
   const selectedRun = runs.find((run) => run.run_id === selectedCalibrationRunId) ?? null
+  const hasMissingSelectedRunOption =
+    selectedCalibrationRunId.length > 0 && selectedRun === null
+  const hasCustomDictionaryOption =
+    dictionary.length > 0 && !ARUCO_DICTIONARIES.includes(dictionary as (typeof ARUCO_DICTIONARIES)[number])
   const calibrationIsNonPass = selectedRun !== null && !selectedRun.accepted
+
+  const activeConfig = pipeline?.config ?? null
+  const activeCalibrationId =
+    pipeline?.pose.calibration_run_id ?? activeConfig?.calibration_run_id ?? null
 
   const handleStart = async () => {
     setFormValidationError(null)
     onClearActionError()
 
-    const parsedInterval = Number(mlIntervalText)
-    if (!Number.isFinite(parsedInterval) || parsedInterval < 0) {
-      setFormValidationError('ML interval must be a number >= 0 seconds.')
+    const built = buildPipelineStartPayload(controls, pipeline)
+    if (!built.ok) {
+      setFormValidationError(built.error)
       return
     }
 
-    const parsedMarkerSize = Number(markerSizeText)
-    if (!Number.isFinite(parsedMarkerSize) || parsedMarkerSize <= 0) {
-      setFormValidationError('Marker size must be greater than 0 metres.')
-      return
-    }
-
-    let parsedThreshold: number | null = null
-    if (mlMode === 'binary' && mlThresholdText.trim().length > 0) {
-      const candidate = Number(mlThresholdText)
-      if (!Number.isFinite(candidate) || candidate < 0.5 || candidate > 1.0) {
-        setFormValidationError('Binary ML threshold must be between 0.50 and 1.00.')
-        return
-      }
-      parsedThreshold = candidate
-    }
-
-    const effectiveCalibrationId =
-      selectedCalibrationRunId.trim().length > 0 ? selectedCalibrationRunId : null
-
-    if (recordPoseCsv && effectiveCalibrationId === null) {
-      setFormValidationError('Recording pose CSV requires selecting a calibration run.')
-      return
-    }
-
-    const payload: PipelineStartRequest = {
-      calibration_run_id: effectiveCalibrationId,
-      allow_provisional: allowProvisional,
-      dictionary,
-      marker_size_m: parsedMarkerSize,
-      ml_mode: mlMode,
-      ml_interval_s: parsedInterval,
-      ml_threshold: mlMode === 'binary' ? parsedThreshold : null,
-      record_pose_csv: effectiveCalibrationId !== null ? recordPoseCsv : false,
-    }
-
-    await onStartPipeline(payload)
+    await onStartPipeline(built.payload)
   }
 
   return (
@@ -191,14 +178,64 @@ export function PipelineControlsPanel({
       <div className="mt-3 rounded-lg border border-slate-700/60 bg-[#050A14]/65 px-3 py-2 text-xs">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="text-[#8295AD]">Lifecycle State</span>
-          <span className="font-mono font-semibold text-[#EAF4FF] uppercase">
-            {pipelineStatus}
-            {pipeline?.started_at_utc ? ` · since ${formatIsoTimestamp(pipeline.started_at_utc)}` : ''}
+          <span
+            className={`font-mono font-semibold uppercase ${
+              isBackendUnreachable || pipelineStatus === 'error'
+                ? 'text-rose-300'
+                : 'text-[#EAF4FF]'
+            }`}
+          >
+            {isBackendUnreachable
+              ? 'UNREACHABLE'
+              : pipeline === null
+                ? 'CONNECTING'
+                : pipelineStatus === 'running' && !pipeline.stream.is_connected
+                  ? `RUNNING · ${pipeline.stream.state || 'CONNECTING'}`
+                  : pipelineStatus}
+            {!isBackendUnreachable && pipeline?.started_at_utc && isActive
+              ? ` · since ${formatIsoTimestamp(pipeline.started_at_utc)}`
+              : ''}
           </span>
         </div>
-        {pipeline?.config?.pose_csv_path ? (
+        {isActive && activeConfig ? (
+          <div className="mt-1.5 space-y-1 border-t border-slate-800/80 pt-1.5 font-mono text-[11px] text-[#8295AD]">
+            <div className="truncate">
+              Calibration:{' '}
+              <span className="text-[#EAF4FF]">
+                {activeCalibrationId
+                  ? `${activeCalibrationId} (${
+                      pipeline?.pose.enabled
+                        ? `${pipeline.pose.quality_status ?? 'UNKNOWN'} · ${
+                            pipeline.pose.calibration_accepted ? 'Accepted' : 'Provisional'
+                          }`
+                        : 'Pose initializing'
+                    })`
+                  : 'None (Detection only)'}
+              </span>
+            </div>
+            <div className="truncate">
+              Config:{' '}
+              <span className="text-[#EAF4FF]">
+                {activeConfig.dictionary} · {activeConfig.marker_size_m.toFixed(3)} m · ML:{' '}
+                {activeConfig.ml_mode}
+              </span>
+            </div>
+            <div className="truncate">
+              Pose CSV:{' '}
+              <span
+                className={
+                  activeConfig.record_pose_csv ? 'text-emerald-300' : 'text-[#EAF4FF]'
+                }
+              >
+                {activeConfig.record_pose_csv
+                  ? `Recording · ${activeConfig.pose_csv_path ?? 'pending'}`
+                  : 'Disabled'}
+              </span>
+            </div>
+          </div>
+        ) : activeConfig?.pose_csv_path ? (
           <div className="mt-1 truncate font-mono text-[11px] text-[#8295AD]">
-            Pose CSV: <span className="text-[#EAF4FF]">{pipeline.config.pose_csv_path}</span>
+            Last Pose CSV: <span className="text-[#EAF4FF]">{activeConfig.pose_csv_path}</span>
           </div>
         ) : null}
       </div>
@@ -221,20 +258,28 @@ export function PipelineControlsPanel({
       ) : null}
 
       {/* API & Validation Errors */}
-      {formValidationError || actionError || pipeline?.last_error || configError || calibrationsError ? (
+      {formValidationError ||
+      actionError ||
+      pipelineError ||
+      pipeline?.last_error ||
+      configError ||
+      calibrationsError ? (
         <div
           role="alert"
           className="mt-3 space-y-1.5 rounded-lg border border-rose-500/45 bg-rose-500/12 px-3 py-2.5 text-xs text-rose-200"
         >
           <div className="flex items-start justify-between gap-2">
-            <div className="flex items-start gap-2">
-              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
-              <div className="space-y-1 break-words">
-                {formValidationError ? <p>{formValidationError}</p> : null}
-                {actionError ? <p>{actionError}</p> : null}
-                {pipeline?.last_error ? <p>Pipeline: {pipeline.last_error}</p> : null}
-                {configError ? <p>Config: {configError}</p> : null}
-                {calibrationsError ? <p>Calibrations: {calibrationsError}</p> : null}
+            <div className="space-y-1 break-words">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+                <div className="space-y-1">
+                  {formValidationError ? <p>{formValidationError}</p> : null}
+                  {actionError ? <p>{actionError}</p> : null}
+                  {pipelineError ? <p>Pipeline status: {pipelineError}</p> : null}
+                  {pipeline?.last_error ? <p>Pipeline: {pipeline.last_error}</p> : null}
+                  {configError ? <p>Config: {configError}</p> : null}
+                  {calibrationsError ? <p>Calibrations: {calibrationsError}</p> : null}
+                </div>
               </div>
             </div>
             {actionError || formValidationError ? (
@@ -268,16 +313,21 @@ export function PipelineControlsPanel({
             id={calibSelectId}
             value={selectedCalibrationRunId}
             onChange={(e) => {
-              const next = e.target.value
-              onSelectCalibrationRunId(next)
-              if (next.length === 0) {
-                setRecordPoseCsv(false)
-              }
+              onSelectCalibrationRunId(e.target.value)
             }}
             disabled={!canStart}
             className="mt-1.5 w-full rounded-lg border border-slate-700/80 bg-[#050A14] px-3 py-2 text-xs text-[#EAF4FF] focus:border-[#00E5FF] focus:outline-none disabled:opacity-55"
           >
             <option value="">None (ArUco detection only — no pose estimation)</option>
+            {hasMissingSelectedRunOption ? (
+              <option value={selectedCalibrationRunId}>
+                {selectedCalibrationRunId}
+                {pipeline?.pose.calibration_run_id === selectedCalibrationRunId &&
+                pipeline.pose.quality_status
+                  ? ` [${pipeline.pose.quality_status}]`
+                  : ' (Active on backend)'}
+              </option>
+            ) : null}
             {runs.map((run) => (
               <option key={run.run_id} value={run.run_id}>
                 {run.run_id} [{run.quality_status}
@@ -297,7 +347,10 @@ export function PipelineControlsPanel({
               id={allowProvisionalId}
               type="checkbox"
               checked={allowProvisional}
-              onChange={(e) => setAllowProvisional(e.target.checked)}
+              onChange={(e) => {
+                const checked = e.target.checked
+                onUpdateControls((prev) => ({ ...prev, allowProvisional: checked }))
+              }}
               disabled={!canStart}
               className="h-3.5 w-3.5 rounded border-slate-600 bg-[#050A14] accent-[#00E5FF]"
             />
@@ -336,7 +389,10 @@ export function PipelineControlsPanel({
           <select
             id={mlModeSelectId}
             value={mlMode}
-            onChange={(e) => setMlMode(e.target.value as MlMode)}
+            onChange={(e) => {
+              const nextMode = e.target.value as MlMode
+              onUpdateControls((prev) => ({ ...prev, mlMode: nextMode }))
+            }}
             disabled={!canStart}
             className="mt-1.5 w-full rounded-lg border border-slate-700/80 bg-[#050A14] px-3 py-2 text-xs text-[#EAF4FF] focus:border-[#00E5FF] focus:outline-none disabled:opacity-55"
           >
@@ -376,10 +432,16 @@ export function PipelineControlsPanel({
             <select
               id={dictSelectId}
               value={dictionary}
-              onChange={(e) => setDictionary(e.target.value)}
+              onChange={(e) => {
+                const nextDict = e.target.value
+                onUpdateControls((prev) => ({ ...prev, dictionary: nextDict }))
+              }}
               disabled={!canStart}
               className="mt-1 w-full rounded-lg border border-slate-700/80 bg-[#050A14] px-2.5 py-1.5 text-xs text-[#EAF4FF] focus:border-[#00E5FF] focus:outline-none disabled:opacity-55"
             >
+              {hasCustomDictionaryOption ? (
+                <option value={dictionary}>{dictionary}</option>
+              ) : null}
               {ARUCO_DICTIONARIES.map((dictName) => (
                 <option key={dictName} value={dictName}>
                   {dictName}
@@ -401,7 +463,10 @@ export function PipelineControlsPanel({
               min="0.001"
               step="0.001"
               value={markerSizeText}
-              onChange={(e) => setMarkerSizeText(e.target.value)}
+              onChange={(e) => {
+                const nextSize = e.target.value
+                onUpdateControls((prev) => ({ ...prev, markerSizeText: nextSize }))
+              }}
               disabled={!canStart}
               className="mt-1 w-full rounded-lg border border-slate-700/80 bg-[#050A14] px-2.5 py-1.5 font-mono text-xs text-[#EAF4FF] focus:border-[#00E5FF] focus:outline-none disabled:opacity-55"
             />
@@ -420,7 +485,10 @@ export function PipelineControlsPanel({
               min="0"
               step="0.1"
               value={mlIntervalText}
-              onChange={(e) => setMlIntervalText(e.target.value)}
+              onChange={(e) => {
+                const nextInterval = e.target.value
+                onUpdateControls((prev) => ({ ...prev, mlIntervalText: nextInterval }))
+              }}
               disabled={!canStart || mlMode === 'none'}
               className="mt-1 w-full rounded-lg border border-slate-700/80 bg-[#050A14] px-2.5 py-1.5 font-mono text-xs text-[#EAF4FF] focus:border-[#00E5FF] focus:outline-none disabled:opacity-45"
             />
@@ -441,7 +509,10 @@ export function PipelineControlsPanel({
               step="0.05"
               placeholder="0.50-1.00"
               value={mlThresholdText}
-              onChange={(e) => setMlThresholdText(e.target.value)}
+              onChange={(e) => {
+                const nextThresh = e.target.value
+                onUpdateControls((prev) => ({ ...prev, mlThresholdText: nextThresh }))
+              }}
               disabled={!canStart || mlMode !== 'binary'}
               className="mt-1 w-full rounded-lg border border-slate-700/80 bg-[#050A14] px-2.5 py-1.5 font-mono text-xs text-[#EAF4FF] placeholder:text-[#8295AD]/60 focus:border-[#00E5FF] focus:outline-none disabled:opacity-45"
             />
@@ -458,7 +529,10 @@ export function PipelineControlsPanel({
             id={recordCsvId}
             type="checkbox"
             checked={recordPoseCsv}
-            onChange={(e) => setRecordPoseCsv(e.target.checked)}
+            onChange={(e) => {
+              const checked = e.target.checked
+              onUpdateControls((prev) => ({ ...prev, recordPoseCsv: checked }))
+            }}
             disabled={!canStart || selectedCalibrationRunId.length === 0}
             className="h-3.5 w-3.5 rounded border-slate-600 bg-[#050A14] accent-[#00E5FF]"
           />

@@ -29,6 +29,7 @@ export const DEFAULT_CALIBRATIONS_INTERVAL_MS = 15_000
 export const DEFAULT_PIPELINE_INTERVAL_MS = 1_000
 export const DEFAULT_IMU_STATUS_INTERVAL_MS = 1_000
 export const DEFAULT_IMU_LATEST_INTERVAL_MS = 1_000
+export const DEFAULT_IMU_HISTORY_INTERVAL_MS = 1_000
 
 export interface UseSupraDashboardOptions {
   enabled?: boolean
@@ -38,16 +39,11 @@ export interface UseSupraDashboardOptions {
   pipelineIntervalMs?: number
   imuStatusIntervalMs?: number
   imuLatestIntervalMs?: number
+  imuHistoryIntervalMs?: number
   pollCalibrations?: boolean
   pollImuLatest?: boolean
+  pollImuHistory?: boolean
   imuHistoryDefaultLimit?: number
-}
-
-export interface ImuHistoryState {
-  data: ImuHistoryResponse | null
-  error: string | null
-  isLoading: boolean
-  refresh: (limit?: number) => Promise<ImuHistoryResponse | null>
 }
 
 export interface UseSupraDashboardResult {
@@ -57,7 +53,7 @@ export interface UseSupraDashboardResult {
   pipeline: UsePollingResult<PipelineStatusResponse>
   imuStatus: UsePollingResult<ImuStatusResponse>
   imuLatest: UsePollingResult<ImuLatestResponse>
-  imuHistory: ImuHistoryState
+  imuHistory: UsePollingResult<ImuHistoryResponse>
   startPipeline: (payload?: PipelineStartRequest) => Promise<PipelineStatusResponse | null>
   stopPipeline: () => Promise<PipelineStatusResponse | null>
   isStartingPipeline: boolean
@@ -81,23 +77,20 @@ export function useSupraDashboard(
     pipelineIntervalMs = DEFAULT_PIPELINE_INTERVAL_MS,
     imuStatusIntervalMs = DEFAULT_IMU_STATUS_INTERVAL_MS,
     imuLatestIntervalMs = DEFAULT_IMU_LATEST_INTERVAL_MS,
+    imuHistoryIntervalMs = DEFAULT_IMU_HISTORY_INTERVAL_MS,
     pollCalibrations = true,
     pollImuLatest = true,
+    pollImuHistory = true,
     imuHistoryDefaultLimit = 100,
   } = options
 
   const mountedRef = useRef<boolean>(false)
   const pipelineActionInFlightRef = useRef<boolean>(false)
   const pipelineActionControllerRef = useRef<AbortController | null>(null)
-  const imuHistoryControllerRef = useRef<AbortController | null>(null)
 
   const [isStartingPipeline, setIsStartingPipeline] = useState(false)
   const [isStoppingPipeline, setIsStoppingPipeline] = useState(false)
   const [pipelineActionError, setPipelineActionError] = useState<string | null>(null)
-
-  const [imuHistoryData, setImuHistoryData] = useState<ImuHistoryResponse | null>(null)
-  const [imuHistoryError, setImuHistoryError] = useState<string | null>(null)
-  const [imuHistoryLoading, setImuHistoryLoading] = useState(false)
 
   useEffect(() => {
     mountedRef.current = true
@@ -106,8 +99,6 @@ export function useSupraDashboard(
       pipelineActionInFlightRef.current = false
       pipelineActionControllerRef.current?.abort()
       pipelineActionControllerRef.current = null
-      imuHistoryControllerRef.current?.abort()
-      imuHistoryControllerRef.current = null
     }
   }, [])
 
@@ -123,6 +114,10 @@ export function useSupraDashboard(
   )
   const imuStatusFetcher = useCallback((signal: AbortSignal) => fetchImuStatus({ signal }), [])
   const imuLatestFetcher = useCallback((signal: AbortSignal) => fetchImuLatest({ signal }), [])
+  const imuHistoryFetcher = useCallback(
+    (signal: AbortSignal) => fetchImuHistory(imuHistoryDefaultLimit, { signal }),
+    [imuHistoryDefaultLimit],
+  )
 
   const health = usePolling<HealthResponse>({
     fetcher: healthFetcher,
@@ -154,52 +149,17 @@ export function useSupraDashboard(
     enabled,
   })
 
-  const shouldPollImuLatest =
-    enabled &&
-    pollImuLatest &&
-    (Boolean(imuStatus.data?.connected) || (imuStatus.data?.packets_accepted ?? 0) > 0)
-
   const imuLatest = usePolling<ImuLatestResponse>({
     fetcher: imuLatestFetcher,
     intervalMs: imuLatestIntervalMs,
-    enabled: shouldPollImuLatest,
+    enabled: enabled && pollImuLatest,
   })
 
-  const refreshImuHistory = useCallback(
-    async (limit = imuHistoryDefaultLimit): Promise<ImuHistoryResponse | null> => {
-      imuHistoryControllerRef.current?.abort()
-      const controller = new AbortController()
-      imuHistoryControllerRef.current = controller
-
-      if (mountedRef.current) {
-        setImuHistoryLoading(true)
-      }
-
-      try {
-        const result = await fetchImuHistory(limit, { signal: controller.signal })
-        if (!mountedRef.current || controller.signal.aborted) {
-          return null
-        }
-        setImuHistoryData(result)
-        setImuHistoryError(null)
-        return result
-      } catch (err) {
-        if (isAbortError(err) || controller.signal.aborted || !mountedRef.current) {
-          return null
-        }
-        setImuHistoryError(formatApiError(err))
-        return null
-      } finally {
-        if (imuHistoryControllerRef.current === controller) {
-          imuHistoryControllerRef.current = null
-        }
-        if (mountedRef.current) {
-          setImuHistoryLoading(false)
-        }
-      }
-    },
-    [imuHistoryDefaultLimit],
-  )
+  const imuHistory = usePolling<ImuHistoryResponse>({
+    fetcher: imuHistoryFetcher,
+    intervalMs: imuHistoryIntervalMs,
+    enabled: enabled && pollImuHistory,
+  })
 
   const { setData: setPipelineData, refresh: refreshPipeline } = pipeline
   const { refresh: refreshHealth } = health
@@ -207,6 +167,7 @@ export function useSupraDashboard(
   const { refresh: refreshCalibrations } = calibrations
   const { refresh: refreshImuStatus } = imuStatus
   const { refresh: refreshImuLatest } = imuLatest
+  const { refresh: refreshImuHistory } = imuHistory
 
   const triggerStartPipeline = useCallback(
     async (payload?: PipelineStartRequest): Promise<PipelineStatusResponse | null> => {
@@ -299,19 +260,24 @@ export function useSupraDashboard(
     if (pollCalibrations) {
       tasks.push(refreshCalibrations())
     }
-    if (shouldPollImuLatest) {
+    if (pollImuLatest) {
       tasks.push(refreshImuLatest())
+    }
+    if (pollImuHistory) {
+      tasks.push(refreshImuHistory())
     }
     await Promise.all(tasks)
   }, [
     pollCalibrations,
+    pollImuHistory,
+    pollImuLatest,
     refreshCalibrations,
     refreshConfig,
     refreshHealth,
+    refreshImuHistory,
     refreshImuLatest,
     refreshImuStatus,
     refreshPipeline,
-    shouldPollImuLatest,
   ])
 
   const isInitialLoading =
@@ -319,6 +285,8 @@ export function useSupraDashboard(
     config.isLoading ||
     pipeline.isLoading ||
     imuStatus.isLoading ||
+    (pollImuLatest && imuLatest.isLoading) ||
+    (pollImuHistory && imuHistory.isLoading) ||
     (pollCalibrations && calibrations.isLoading)
 
   const hasAnyError = Boolean(
@@ -327,8 +295,8 @@ export function useSupraDashboard(
       (pollCalibrations && calibrations.error) ||
       pipeline.error ||
       imuStatus.error ||
-      imuLatest.error ||
-      imuHistoryError ||
+      (pollImuLatest && imuLatest.error) ||
+      (pollImuHistory && imuHistory.error) ||
       pipelineActionError,
   )
 
@@ -339,12 +307,7 @@ export function useSupraDashboard(
     pipeline,
     imuStatus,
     imuLatest,
-    imuHistory: {
-      data: imuHistoryData,
-      error: imuHistoryError,
-      isLoading: imuHistoryLoading,
-      refresh: refreshImuHistory,
-    },
+    imuHistory,
     startPipeline: triggerStartPipeline,
     stopPipeline: triggerStopPipeline,
     isStartingPipeline,
