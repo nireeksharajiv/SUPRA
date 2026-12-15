@@ -40,6 +40,19 @@ def _clean_env(**updates):
 
 class DatasetConfigTests(unittest.TestCase):
 
+    def test_solnet_live_model_path_defaults_to_e2a_fold_five(self):
+        with _clean_env():
+            path = ml_config.get_solnet_binary_live_model_path()
+            self.assertEqual(
+                path,
+                Path(r"C:\SUPRA_DATASET\models\solnet_binary\e2a_lighting_colour_groupkfold\fold_05\solnet_binary_fold_05_best.pth"),
+            )
+
+    def test_solnet_live_model_path_honors_override(self):
+        override = Path("C:/custom/checkpoint.pth")
+        with _clean_env(SUPRA_SOLNET_BINARY_MODEL_PATH=str(override)):
+            self.assertEqual(ml_config.get_solnet_binary_live_model_path(), override)
+
     def test_default_paths_under_c_supra_dataset(self):
         with _clean_env():
             paths = ml_config.get_paths()

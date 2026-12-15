@@ -68,7 +68,7 @@ async def run(args: argparse.Namespace) -> None:
     await runtime.start()
     logging.getLogger("supra.launcher").info(
         "Runtime launched. Ctrl+C stops all enabled components. "
-        "Camera pose is relative to the camera; GPS is not configured."
+        "Camera pose is relative to the camera."
     )
     try:
         await asyncio.Future()

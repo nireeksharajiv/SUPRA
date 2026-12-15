@@ -13,7 +13,7 @@ import torch
 import torch.nn as nn
 from torchvision import models, transforms
 
-from ml.config import get_model_path
+from ml.config import get_model_path, get_solnet_binary_live_model_path as _configured_binary_model_path
 
 
 # ==================================================
@@ -333,20 +333,8 @@ SOLNET_BINARY_SCOPE = "binary soiling only (clean vs dirty); no crack/damage det
 
 
 def get_solnet_binary_live_model_path():
-    """Experimental live checkpoint: SUPRA_SOLNET_BINARY_MODEL_PATH if set, else E2A fold 5."""
-
-    import os
-    from ml.config import ENV_SOLNET_BINARY_MODEL_PATH, get_paths
-
-    override = os.environ.get(ENV_SOLNET_BINARY_MODEL_PATH, "").strip()
-    if override:
-        return Path(override).expanduser()
-    fold = SOLNET_BINARY_LIVE_FOLD
-    return (
-        get_paths().solnet_binary_e2a_groupkfold_models_dir
-        / f"fold_{fold:02d}"
-        / f"solnet_binary_fold_{fold:02d}_best.pth"
-    )
+    """Experimental live checkpoint: override if set, otherwise E2A fold 5."""
+    return _configured_binary_model_path()
 
 
 def _validate_bgr_frame(frame):

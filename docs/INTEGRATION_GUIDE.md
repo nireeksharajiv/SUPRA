@@ -19,8 +19,7 @@ separate worker thread and also reads the newest-frame slot; it does not make a
 frame queue or block camera acquisition. Runtime state is protected by
 `IntegrationState` and returned as defensive, JSON-friendly copies.
 
-GPS is represented only as `not_configured`. Android timestamps remain
-monotonic nanoseconds since phone boot. Camera arrival timestamps are laptop
+Android timestamps remain monotonic nanoseconds since phone boot. Camera arrival timestamps are laptop
 read-completion times and are not camera capture timestamps.
 
 ## Dependencies
@@ -39,10 +38,15 @@ the development requirement with `python -m pip install -r requirements-dev.txt`
 ML is optional and disabled by default. The current environment does not have
 PyTorch, torchvision, or Pillow installed. Install compatible versions for
 your Python and CPU/GPU setup before using `--enable-ml`; see the official
-[PyTorch install selector](https://pytorch.org/get-started/locally/). ML model
-weights are expected at the path resolved by `ml.config` (typically under
-`C:\SUPRA_DATASET\models\solnet_binary`). No untrained fallback is used for
-the binary classifier.
+[PyTorch install selector](https://pytorch.org/get-started/locally/). The default
+E2A fold-5 checkpoint resolved by `ml.inference` is:
+
+```text
+C:\SUPRA_DATASET\models\solnet_binary\e2a_lighting_colour_groupkfold\fold_05\solnet_binary_fold_05_best.pth
+```
+
+Override it with `SUPRA_SOLNET_BINARY_MODEL_PATH` if needed. No untrained
+fallback is used for the binary classifier.
 
 ## Camera and calibration configuration
 
@@ -120,6 +124,15 @@ and detector latency. A processed frame with no markers is represented by
 `detected: false` and an empty marker list. StreamReader statistics include
 reconnects, errors, and its bounded latest-frame buffer size.
 
+Camera, ArUco and valid-pose freshness use monotonic update times. Their
+defaults are 1.0 second each and can be changed with
+`camera_frame_stale_after_seconds`, `aruco_stale_after_seconds`, and
+`pose_stale_after_seconds` when constructing `SupraRuntime`. Snapshots expose
+`*_age_ms`, `stale`, and `live` fields. `aruco.detected` and
+`pose.current_markers` describe live data only; `detected_last_frame`,
+`aruco.markers`, and `pose.last_valid_markers` retain diagnostics after a
+disconnect. Treat pose coordinates as live only when `pose.live` is true.
+
 Pose entries are camera-relative (X right, Y down, Z forward; metres), never
 global UAV position. Invalid pose statuses and reprojection errors remain
 available in the snapshot. Provisional poses remain explicitly unaccepted.
@@ -131,6 +144,14 @@ Install compatible PyTorch, torchvision and Pillow first, then run:
 ```powershell
 python tools/run_supra.py --enable-ml --allow-provisional
 ```
+
+The current interpreter is Python 3.13.15; PyTorch, torchvision and Pillow are
+not installed. The selected E2A fold-5 checkpoint is present and is about
+6.2 MB. C: currently has about 233 GiB free, but no ML packages were installed
+because their Python/CUDA build and package footprint were not being validated
+in this code-only pass. CPU runtime and latency must be measured when compatible
+packages are available; the worker is limited to one inference per second by
+default and is isolated from frame acquisition.
 
 The runtime uses `SolNetBinaryClassifier` and the repository's existing
 preprocessing and worker. Results include the experimental binary prediction,
@@ -158,8 +179,8 @@ ml = runtime.get_latest_ml_result()
 ```
 
 Call `await runtime.stop()` during application shutdown. The snapshot includes
-component health/errors, IMU, camera, ArUco detections, poses, ML state and an
-unconfigured GPS placeholder. `IntegrationState` returns defensive copies.
+component health/errors, IMU, camera, ArUco detections, poses and ML state.
+`IntegrationState` returns defensive copies.
 
 Python objects are not shared between separate processes. The future FastAPI
 backend can consume this interface by owning `SupraRuntime` in its application
@@ -167,6 +188,85 @@ lifespan and calling these methods from its routes. If the backend must remain
 a separate process from `tools/run_supra.py`, the team must agree on an IPC
 contract (for example a local service or message transport); this integration
 does not invent or expose a second network API.
+
+## GPS contract v1 (documentation only)
+
+GPS remains owned by the GPS teammate. Acquisition and a runtime publication
+method are not implemented here. This versioned JSON object is the contract
+the adapter should emit; a receiver with no current fix still emits the full
+object with nullable measurement fields:
+
+```json
+{
+  "schema_version": "supra.gps.fix.v1",
+  "enabled": true,
+  "connected": true,
+  "fix_status": "3d",
+  "fix_valid": true,
+  "fix_quality": "autonomous",
+  "latitude_deg": 12.9716,
+  "longitude_deg": 77.5946,
+  "altitude_m": 920.0,
+  "ground_speed_m_s": 1.2,
+  "course_over_ground_deg": 84.0,
+  "satellites_used": 9,
+  "hdop": 0.8,
+  "measurement_timestamp_utc": "2026-12-15T10:30:00+00:00",
+  "received_at_utc": "2026-12-15T10:30:00.120+00:00",
+  "age_ms": 120,
+  "fresh": true
+}
+```
+
+All fields shown are required keys. `latitude_deg`, `longitude_deg`,
+`altitude_m`, `ground_speed_m_s`, `course_over_ground_deg`,
+`measurement_timestamp_utc`, `satellites_used`, and `hdop` may have null values
+when unavailable; the keys must still be present. Types are: strings for
+version, status, quality and timestamps; booleans for enabled/connected/fix
+valid/fresh; finite JSON numbers (never booleans) for coordinates, altitude,
+speed, course and HDOP; a nonnegative integer or null for satellite count; and
+a nonnegative number or null for age in milliseconds.
+
+The only optional object key is `altitude_datum`; if `altitude_m` is non-null,
+this key is required and is either `ellipsoid` or `mean_sea_level`.
+
+`fix_status` is one of `no_fix`, `invalid`, `2d`, `3d`. `fix_quality` is one of
+`unknown`, `standalone`, `differential`, `rtk_float`, `rtk_fixed`. For a valid
+2D/3D fix, `fix_valid` is true; otherwise it is false. Latitude and longitude
+are WGS 84 degrees in [-90, 90] and [-180, 180]. Altitude is metres above the
+datum named by optional adapter metadata `altitude_datum` (`ellipsoid` or
+`mean_sea_level`); use null for altitude if that datum cannot be established.
+Speed is
+ground speed in metres/second and must be nonnegative. Course-over-ground is
+degrees clockwise from true north in [0, 360); it is null when course is not
+meaningful, including at zero/near-zero speed. `satellites_used` counts
+satellites used in the solution (not merely visible); HDOP is dimensionless.
+
+`measurement_timestamp_utc` is the receiver's UTC time for the fix. It is null
+when the receiver supplies no valid measurement time. `received_at_utc` is the
+laptop UTC time when the adapter received the latest receiver message, even
+when it reports no fix. `age_ms` is computed from that local receipt using a
+monotonic clock; `fresh` is true only when connected, fix-valid, and no more
+than 2,000 ms old. The freshness threshold is an adapter setting and must be
+reported in deployment configuration. Device UTC and laptop UTC must not be
+subtracted to compute age.
+
+For `no_fix` or `invalid`, set `fix_valid: false`, `fresh: false`, and position,
+altitude, speed and course fields to null. Keep receiver connection, quality,
+satellite count and HDOP if reported. A stale last good fix may be retained
+for diagnostics only; consumers must use position only when both `fix_valid`
+and `fresh` are true. A disconnected adapter sets `connected: false` and
+`fresh: false` immediately.
+
+The GPS teammate can implement a standalone adapter with `start()`, `stop()`,
+and `get_latest_fix()` methods. The application coordinator reads the complete
+latest object (including a no-fix/disconnected state) and passes it to the
+GPS-owned integration hook `runtime.publish_gps_snapshot(fix)`. That hook will
+store the latest contract object under `get_system_snapshot()["gps"]`; a
+FastAPI route can expose the same nested object. The hook does not exist in
+this runtime today and must be added by the GPS-owning change. The adapter
+must not write IMU, camera, ArUco or pose state directly. This section adds no
+GPS acquisition or fabricated fix data.
 
 ## Limitations and extension points
 
@@ -180,7 +280,4 @@ does not invent or expose a second network API.
   classify damage independently.
 - There is no sensor fusion, global UAV positioning, flight control or
   autonomous navigation.
-- GPS is pending the other teammate's confirmed Android packet contract. Add a
-  future GPS service under `supra_core/telemetry/` and expose its snapshot via
-  `IntegrationState` after that contract is agreed. Do not reuse the IMU port
-  or infer a schema.
+- GPS is outside this runtime's scope.

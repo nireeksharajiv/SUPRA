@@ -5,6 +5,8 @@ from __future__ import annotations
 from copy import deepcopy
 from datetime import datetime, timezone
 import threading
+import time
+import math
 from typing import Any
 
 
@@ -15,7 +17,23 @@ def utc_now() -> str:
 class IntegrationState:
     """Owns the latest component state and returns defensive copies."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, camera_frame_stale_after_seconds: float = 1.0,
+                 aruco_stale_after_seconds: float = 1.0,
+                 pose_stale_after_seconds: float = 1.0) -> None:
+        thresholds = {
+            "camera_frame": camera_frame_stale_after_seconds,
+            "aruco": aruco_stale_after_seconds,
+            "pose": pose_stale_after_seconds,
+        }
+        for name, value in thresholds.items():
+            if isinstance(value, bool) or not isinstance(value, (int, float)) \
+                    or not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{name} freshness threshold must be a positive finite number")
+        self._freshness_thresholds = thresholds
+        self._camera_frame_updated_mono: float | None = None
+        self._aruco_updated_mono: float | None = None
+        self._valid_pose_updated_mono: float | None = None
+        self._current_frame_has_valid_pose = False
         self._lock = threading.RLock()
         self._snapshot: dict[str, Any] = {
             "system_status": "starting",
@@ -35,30 +53,37 @@ class IntegrationState:
                 "frames_received": 0, "frames_processed": 0,
                 "frames_skipped": 0, "frame_arrival_timestamp_kind": "laptop_read_completion",
                 "last_frame_arrival_utc": None,
+                "frame_updated_monotonic_s": None, "frame_age_ms": None,
+                "frame_stale": True, "frame_live": False,
             },
             "aruco": {
                 "available": False, "detected": False, "markers": [],
                 "ignored_count": 0, "rejected_count": 0,
                 "last_frame_seq": None, "processed_at_utc": None,
+                "updated_monotonic_s": None, "age_ms": None,
+                "stale": True, "live": False, "detected_last_frame": False,
             },
             "pose": {
                 "available": False, "coordinate_frame": "camera",
                 "units": "metres", "calibration_status": "unavailable",
                 "calibration_accepted": False, "frame_size_ok": None,
                 "markers": [], "processed_at_utc": None,
+                "last_valid_markers": [], "updated_monotonic_s": None,
+                "valid_pose_updated_monotonic_s": None,
+                "age_ms": None, "stale": True, "live": False,
             },
             "ml": {
                 "enabled": False, "available": False, "model_type": None,
-                "status": "disabled", "prediction": None,
+                "model_status": "disabled", "status": "disabled", "prediction": None,
                 "confidence": None, "inference_latency_ms": None,
                 "result_timestamp_utc": None, "result_stale": True,
             },
-            "gps": {"status": "not_configured", "available": False},
         }
 
     def set_system_status(self, status: str) -> None:
         with self._lock:
             self._snapshot["system_status"] = status
+            self._refresh_health()
             self._touch()
 
     def set_component(self, name: str, status: str, error: str | None = None,
@@ -95,6 +120,12 @@ class IntegrationState:
     def update_camera(self, details: dict[str, Any]) -> None:
         with self._lock:
             self._snapshot["camera"].update(deepcopy(details))
+            frame_time = details.get("frame_arrival_monotonic_s")
+            if frame_time is not None:
+                self._camera_frame_updated_mono = float(frame_time)
+                self._snapshot["camera"]["frame_updated_monotonic_s"] = float(frame_time)
+                if details.get("last_frame_arrival_utc") is not None:
+                    self._snapshot["camera"]["last_frame_arrival_utc"] = details["last_frame_arrival_utc"]
             self._touch()
 
     def update_vision(self, *, frame_seq: int, arrival_utc: str,
@@ -106,13 +137,20 @@ class IntegrationState:
                       processing_fps: float, frames_processed: int,
                       frames_skipped: int) -> None:
         now = utc_now()
+        now_mono = time.perf_counter()
         with self._lock:
             self._snapshot["aruco"] = {
                 "available": True, "detected": bool(detections),
                 "markers": deepcopy(detections), "ignored_count": ignored_count,
                 "rejected_count": rejected_count, "detection_latency_ms": detection_ms,
                 "last_frame_seq": frame_seq, "processed_at_utc": now,
+                "updated_monotonic_s": now_mono,
             }
+            self._aruco_updated_mono = now_mono
+            valid_poses = [pose for pose in (poses or []) if pose.get("valid")]
+            if valid_poses:
+                self._valid_pose_updated_mono = now_mono
+            self._current_frame_has_valid_pose = bool(valid_poses)
             self._snapshot["pose"] = {
                 "available": poses is not None and pose_error is None,
                 "coordinate_frame": "camera", "units": "metres",
@@ -121,7 +159,11 @@ class IntegrationState:
                 "frame_size_ok": frame_size_ok,
                 "error": pose_error,
                 "markers": deepcopy(poses) if poses is not None else [],
+                "last_valid_markers": deepcopy(valid_poses) if valid_poses else
+                    deepcopy(self._snapshot["pose"].get("last_valid_markers", [])),
                 "processed_at_utc": now,
+                "updated_monotonic_s": now_mono,
+                "valid_pose_updated_monotonic_s": self._valid_pose_updated_mono,
             }
             self._snapshot["camera"].update({
                 "last_frame_arrival_utc": arrival_utc,
@@ -138,16 +180,31 @@ class IntegrationState:
             self._touch()
 
     def update_ml(self, result: dict[str, Any] | None, error: str | None = None,
-                  enabled: bool = True, running: bool = True) -> None:
+                  enabled: bool = True, running: bool = True,
+                  model_type: str | None = None, model_status: str | None = None,
+                  model_path: str | None = None) -> None:
         now = utc_now()
         with self._lock:
             if result is None:
                 self._snapshot["ml"].update({
                     "enabled": enabled, "available": False,
                     "status": "error" if error else "waiting" if enabled else "disabled",
+                    "model_status": model_status or (
+                        "error" if error else "ready" if enabled and running else
+                        "disabled" if not enabled else "loading"
+                    ),
                     "error": error,
                 })
-                status = "error" if error else "running" if running and enabled else "disabled"
+                if model_type is not None:
+                    self._snapshot["ml"]["model_type"] = model_type
+                if model_path is not None:
+                    self._snapshot["ml"]["model_path"] = model_path
+                status = (
+                    "error" if error else
+                    "loading" if enabled and model_status == "loading" else
+                    "running" if running and enabled else
+                    "disabled"
+                )
                 self._snapshot["components"]["ml"].update({"status": status, "error": error})
             else:
                 prediction = deepcopy(result.get("prediction") or {})
@@ -156,7 +213,8 @@ class IntegrationState:
                 self._snapshot["ml"].update({
                     "enabled": enabled, "available": not stale,
                     "status": "stale" if stale else prediction.get("status", "ready"),
-                    "model_type": prediction.get("model_type"),
+                    "model_type": prediction.get("model_type") or model_type,
+                    "model_status": model_status or "ready",
                     "prediction": prediction.get("predicted_class") or prediction.get("raw_prediction"),
                     "confidence": prediction.get("confidence"),
                     "inference_latency_ms": result.get("classify_ms"),
@@ -167,14 +225,54 @@ class IntegrationState:
                     "result_stale": stale, "experimental": prediction.get("experimental", True),
                     "error": error,
                 })
-                self._snapshot["components"]["ml"].update({"status": "running", "error": error})
+                self._snapshot["components"]["ml"].update({
+                    "status": "error" if error else "running", "error": error
+                })
+                if model_path is not None:
+                    self._snapshot["ml"]["model_path"] = model_path
             self._refresh_health()
             self._touch()
 
     def get_system_snapshot(self) -> dict[str, Any]:
         with self._lock:
             self._snapshot["updated_at_utc"] = utc_now()
-            return deepcopy(self._snapshot)
+            snapshot = deepcopy(self._snapshot)
+            now_mono = time.perf_counter()
+
+            def age_ms(updated: float | None) -> float | None:
+                return None if updated is None else max(0.0, (now_mono - updated) * 1000.0)
+
+            frame_age = age_ms(self._camera_frame_updated_mono)
+            camera_live = bool(snapshot["camera"].get("connected")) and frame_age is not None \
+                and frame_age <= self._freshness_thresholds["camera_frame"] * 1000.0
+            snapshot["camera"].update({
+                "frame_age_ms": frame_age,
+                "frame_stale": not camera_live,
+                "frame_live": camera_live,
+            })
+
+            aruco_age = age_ms(self._aruco_updated_mono)
+            aruco_stale = aruco_age is None or aruco_age > self._freshness_thresholds["aruco"] * 1000.0
+            aruco_live = camera_live and not aruco_stale
+            last_detected = bool(snapshot["aruco"].get("detected"))
+            snapshot["aruco"].update({
+                "age_ms": aruco_age,
+                "stale": not aruco_live,
+                "live": aruco_live,
+                "detected_last_frame": last_detected,
+                "detected": last_detected and aruco_live,
+            })
+
+            pose_age = age_ms(self._valid_pose_updated_mono)
+            pose_stale = pose_age is None or pose_age > self._freshness_thresholds["pose"] * 1000.0
+            pose_live = camera_live and self._current_frame_has_valid_pose and not pose_stale
+            snapshot["pose"].update({
+                "age_ms": pose_age,
+                "stale": not pose_live,
+                "live": pose_live,
+                "current_markers": deepcopy(snapshot["pose"].get("markers", [])) if pose_live else [],
+            })
+            return snapshot
 
     def _touch(self) -> None:
         self._snapshot["updated_at_utc"] = utc_now()

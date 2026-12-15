@@ -10,6 +10,7 @@ DEFAULT_DATA_ROOT = Path(r"C:\SUPRA_DATASET")
 DEFAULT_MODEL_FILENAME = "supra_mobilenetv3_best.pth"
 DEFAULT_SOLNET_BINARY_MODEL_FILENAME = "solnet_binary_mobilenetv3_best.pth"
 DEFAULT_MODEL_INFO_FILENAME = "model_info.json"
+SOLNET_BINARY_LIVE_FOLD = 5
 
 ENV_DATA_ROOT = "SUPRA_DATA_ROOT"
 ENV_MODEL_PATH = "SUPRA_MODEL_PATH"
@@ -107,6 +108,20 @@ def get_solnet_binary_model_path(data_root: Optional[Path] = None) -> Path:
         return Path(override).expanduser()
     root = Path(data_root) if data_root is not None else get_data_root()
     return root / "models" / "solnet_binary" / DEFAULT_SOLNET_BINARY_MODEL_FILENAME
+
+
+def get_solnet_binary_live_model_path() -> Path:
+    """Resolve the experimental live E2A fold checkpoint without ML imports."""
+    override = os.environ.get(ENV_SOLNET_BINARY_MODEL_PATH, "").strip()
+    if override:
+        return Path(override).expanduser()
+    paths = get_paths()
+    fold = SOLNET_BINARY_LIVE_FOLD
+    return (
+        paths.solnet_binary_e2a_groupkfold_models_dir
+        / f"fold_{fold:02d}"
+        / f"solnet_binary_fold_{fold:02d}_best.pth"
+    )
 
 
 def get_paths(

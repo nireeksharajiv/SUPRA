@@ -17,6 +17,8 @@ from supra_core.telemetry.imu_service import IMUTelemetryService
 
 HOST = "0.0.0.0"
 PORT = 8765
+CSV_FLUSH_PACKET_THRESHOLD = 50
+CSV_FLUSH_INTERVAL_SECONDS = 1.0
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 LOG_DIR = PROJECT_ROOT / "data" / "logs" / "imu"
@@ -57,11 +59,19 @@ def _validate_vector3(values, field_name):
         or not all(
             isinstance(v, (int, float))
             and not isinstance(v, bool)
-            and math.isfinite(v)
+            and _is_finite_real(v)
             for v in values
         )
     ):
         raise ValueError(f"Invalid {field_name}")
+
+
+def _is_finite_real(value):
+    """Return whether a JSON numeric value is finite, including huge integers."""
+    try:
+        return math.isfinite(value)
+    except (OverflowError, TypeError, ValueError):
+        return False
 
 
 def validate_message(data):
@@ -118,19 +128,18 @@ def create_csv_logger():
 
     LOG_DIR.mkdir(parents=True, exist_ok=True)
 
-    filename = (
-        "imu_"
-        + datetime.now().strftime("%Y%m%d_%H%M%S")
-        + ".csv"
-    )
-
-    csv_path = LOG_DIR / filename
-
-    csv_file = csv_path.open(
-        "w",
-        newline="",
-        encoding="utf-8"
-    )
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    csv_path = LOG_DIR / f"imu_{stamp}.csv"
+    suffix = 1
+    while True:
+        try:
+            # Exclusive creation ensures a pre-existing log is never truncated,
+            # even if the clock repeats a timestamp.
+            csv_file = csv_path.open("x", newline="", encoding="utf-8")
+            break
+        except FileExistsError:
+            csv_path = LOG_DIR / f"imu_{stamp}_{suffix}.csv"
+            suffix += 1
 
     writer = csv.DictWriter(
         csv_file,
@@ -138,8 +147,6 @@ def create_csv_logger():
     )
 
     writer.writeheader()
-    csv_file.flush()
-
     logging.info("CSV logging to: %s", csv_path)
 
     return csv_file, writer
@@ -180,7 +187,6 @@ def write_csv_row(writer, csv_file, data):
     }
 
     writer.writerow(row)
-    csv_file.flush()
 
 
 async def handle_client(websocket, csv_file, writer, telemetry_service):
@@ -193,6 +199,8 @@ async def handle_client(websocket, csv_file, writer, telemetry_service):
 
     # First packet establishes the baseline for this connection.
     last_sequence = None
+    packets_since_flush = 0
+    last_flush = asyncio.get_running_loop().time()
 
     try:
         async for message in websocket:
@@ -231,6 +239,13 @@ async def handle_client(websocket, csv_file, writer, telemetry_service):
                 # fields are validated first, so malformed packets reach neither sink.
                 telemetry_service.update(data)
                 write_csv_row(writer, csv_file, data)
+                packets_since_flush += 1
+                now = asyncio.get_running_loop().time()
+                if packets_since_flush >= CSV_FLUSH_PACKET_THRESHOLD \
+                        or now - last_flush >= CSV_FLUSH_INTERVAL_SECONDS:
+                    csv_file.flush()
+                    packets_since_flush = 0
+                    last_flush = now
 
                 acc = data["accelerometer"]["values"]
                 gyro = data["gyroscope"]["values"]
@@ -238,7 +253,7 @@ async def handle_client(websocket, csv_file, writer, telemetry_service):
                 mag_bias = data["magnetometer"].get("bias")
 
                 if mag_bias is not None:
-                    logging.info(
+                    logging.debug(
                         "SEQ %d | "
                         "ACC [%.3f, %.3f, %.3f] | "
                         "GYRO [%.4f, %.4f, %.4f] | "
@@ -248,7 +263,7 @@ async def handle_client(websocket, csv_file, writer, telemetry_service):
                         *acc, *gyro, *mag, *mag_bias
                     )
                 else:
-                    logging.info(
+                    logging.debug(
                         "SEQ %d | "
                         "ACC [%.3f, %.3f, %.3f] | "
                         "GYRO [%.4f, %.4f, %.4f] | "
@@ -257,7 +272,7 @@ async def handle_client(websocket, csv_file, writer, telemetry_service):
                         *acc, *gyro, *mag
                     )
 
-            except (json.JSONDecodeError, TypeError, ValueError) as error:
+            except (json.JSONDecodeError, TypeError, ValueError, OverflowError) as error:
                 logging.warning(
                     "Invalid sensor packet: %s",
                     error
@@ -266,7 +281,10 @@ async def handle_client(websocket, csv_file, writer, telemetry_service):
     except ConnectionClosed:
         logging.info("Phone disconnected: %s", remote)
     finally:
-        telemetry_service.mark_disconnected()
+        try:
+            csv_file.flush()
+        finally:
+            telemetry_service.mark_disconnected()
 
 
 async def serve_receiver(telemetry_service, host=HOST, port=PORT, stop_event=None):
@@ -301,7 +319,10 @@ async def serve_receiver(telemetry_service, host=HOST, port=PORT, stop_event=Non
                 await stop_event.wait()
 
     finally:
-        csv_file.close()
+        try:
+            csv_file.flush()
+        finally:
+            csv_file.close()
         logging.info("CSV file closed.")
 
 

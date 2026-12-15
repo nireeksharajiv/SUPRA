@@ -2,7 +2,7 @@
 
 import asyncio
 import csv
-from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import socket
 import tempfile
@@ -29,6 +29,59 @@ def _jpeg_frame():
     ok, encoded = cv2.imencode(".jpg", np.full((720, 1280, 3), 255, np.uint8))
     assert ok
     return encoded.tobytes()
+
+
+class LocalMjpegServer:
+    """Real HTTP multipart MJPEG source for runtime integration tests."""
+
+    def __init__(self):
+        image = np.full((720, 1280, 3), 255, np.uint8)
+        dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+        marker = cv2.aruco.generateImageMarker(dictionary, 2, 180)
+        image[270:450, 550:730] = cv2.cvtColor(marker, cv2.COLOR_GRAY2BGR)
+        ok, encoded = cv2.imencode(".jpg", image)
+        assert ok
+        self.jpeg = encoded.tobytes()
+        self.stopping = threading.Event()
+        source = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.0"
+
+            def log_message(self, *_args):
+                pass
+
+            def do_GET(self):
+                if self.path != "/video":
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "multipart/x-mixed-replace;boundary=supraRuntimeTest")
+                self.end_headers()
+                try:
+                    while not source.stopping.is_set():
+                        data = source.jpeg
+                        self.wfile.write(
+                            f"--supraRuntimeTest\r\nContent-Type: image/jpeg\r\n"
+                            f"Content-Length: {len(data)}\r\n\r\n".encode()
+                            + data + b"\r\n"
+                        )
+                        self.wfile.flush()
+                        time.sleep(0.05)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}/video"
+
+    def close(self):
+        self.stopping.set()
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
 
 
 class FakeReader:
@@ -111,6 +164,93 @@ def _runtime(*, markers=None, poses=None, pose_error=None, seq=5, **kwargs):
 
 
 class IntegrationStateTests(unittest.TestCase):
+    @staticmethod
+    def _record_frame(state, seq, detections, poses):
+        arrival_mono = time.perf_counter()
+        state.update_camera({
+            "enabled": True, "connected": True, "frame_seq": seq,
+            "frame_arrival_monotonic_s": arrival_mono,
+            "last_frame_arrival_utc": "2026-12-15T00:00:00+00:00",
+        })
+        state.update_vision(
+            frame_seq=seq, arrival_utc="2026-12-15T00:00:00+00:00",
+            detections=detections, ignored_count=0, rejected_count=0,
+            detection_ms=1.0, poses=poses, pose_error=None, frame_size_ok=True,
+            calibration_status="PASS", calibration_accepted=True,
+            processing_fps=10.0, frames_processed=seq, frames_skipped=0,
+        )
+
+    @staticmethod
+    def _pose(valid=True):
+        return {"marker_id": 2, "valid": valid, "status": "ok" if valid else "pnp_failed"}
+
+    def test_camera_detection_and_valid_pose_freshness(self):
+        state = IntegrationState()
+        self._record_frame(state, 1, [{"marker_id": 2}], [self._pose()])
+        snapshot = state.get_system_snapshot()
+        self.assertTrue(snapshot["camera"]["frame_live"])
+        self.assertIsNotNone(snapshot["camera"]["frame_age_ms"])
+        self.assertIsNotNone(snapshot["camera"]["frame_updated_monotonic_s"])
+        self.assertTrue(snapshot["aruco"]["live"])
+        self.assertTrue(snapshot["aruco"]["detected"])
+        self.assertIsNotNone(snapshot["aruco"]["updated_monotonic_s"])
+        self.assertTrue(snapshot["pose"]["live"])
+        self.assertEqual(snapshot["pose"]["current_markers"], [self._pose()])
+        self.assertIsNotNone(snapshot["pose"]["valid_pose_updated_monotonic_s"])
+
+    def test_vision_data_becomes_stale_and_is_not_reported_live(self):
+        state = IntegrationState(camera_frame_stale_after_seconds=0.02,
+                                 aruco_stale_after_seconds=0.02,
+                                 pose_stale_after_seconds=0.02)
+        self._record_frame(state, 1, [{"marker_id": 2}], [self._pose()])
+        time.sleep(0.03)
+        snapshot = state.get_system_snapshot()
+        self.assertTrue(snapshot["camera"]["frame_stale"])
+        self.assertTrue(snapshot["aruco"]["stale"])
+        self.assertFalse(snapshot["aruco"]["detected"])
+        self.assertTrue(snapshot["aruco"]["detected_last_frame"])
+        self.assertTrue(snapshot["pose"]["stale"])
+        self.assertFalse(snapshot["pose"]["live"])
+        self.assertEqual(snapshot["pose"]["current_markers"], [])
+        self.assertEqual(snapshot["pose"]["last_valid_markers"], [self._pose()])
+
+    def test_camera_disconnection_preserves_diagnostics_but_clears_live_data(self):
+        state = IntegrationState()
+        self._record_frame(state, 1, [{"marker_id": 2}], [self._pose()])
+        state.update_camera({"connected": False, "stream_state": "STOPPED"})
+        snapshot = state.get_system_snapshot()
+        self.assertFalse(snapshot["camera"]["frame_live"])
+        self.assertFalse(snapshot["aruco"]["live"])
+        self.assertFalse(snapshot["aruco"]["detected"])
+        self.assertTrue(snapshot["aruco"]["detected_last_frame"])
+        self.assertEqual(snapshot["aruco"]["markers"], [{"marker_id": 2}])
+        self.assertFalse(snapshot["pose"]["live"])
+        self.assertEqual(snapshot["pose"]["current_markers"], [])
+        self.assertEqual(snapshot["pose"]["last_valid_markers"], [self._pose()])
+
+    def test_no_detections_and_recovery_after_new_frame(self):
+        state = IntegrationState()
+        self._record_frame(state, 1, [{"marker_id": 2}], [self._pose()])
+        self._record_frame(state, 2, [], [])
+        empty = state.get_system_snapshot()
+        self.assertTrue(empty["aruco"]["live"])
+        self.assertFalse(empty["aruco"]["detected"])
+        self.assertEqual(empty["aruco"]["markers"], [])
+        self.assertFalse(empty["pose"]["live"])
+        self.assertEqual(empty["pose"]["current_markers"], [])
+        self.assertEqual(empty["pose"]["last_valid_markers"], [self._pose()])
+
+        self._record_frame(state, 3, [{"marker_id": 2}], [self._pose()])
+        recovered = state.get_system_snapshot()
+        self.assertTrue(recovered["camera"]["frame_live"])
+        self.assertTrue(recovered["aruco"]["detected"])
+        self.assertTrue(recovered["pose"]["live"])
+
+    def test_freshness_thresholds_must_be_positive_finite_numbers(self):
+        for value in (0, -1, float("inf"), True):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                IntegrationState(camera_frame_stale_after_seconds=value)
+
     def test_camera_starts_disconnected_without_fabricated_frame_data(self):
         camera = IntegrationState().get_system_snapshot()["camera"]
         self.assertFalse(camera["connected"])
@@ -141,6 +281,77 @@ class IntegrationStateTests(unittest.TestCase):
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_successful_and_repeated_shutdown_are_safe(self):
+        runtime = SupraRuntime(enable_imu=False, enable_camera=False, enable_ml=False)
+        async def flow():
+            await runtime.start()
+            await runtime.stop()
+            await runtime.stop()
+        asyncio.run(flow())
+        snapshot = runtime.get_system_snapshot()
+        self.assertEqual(snapshot["system_status"], "stopped")
+        self.assertEqual(snapshot["health"], "stopped")
+
+    def test_worker_timeout_is_reported_and_shutdown_can_be_retried(self):
+        class FakeThread:
+            def __init__(self):
+                self.alive = True
+            def join(self, _timeout):
+                pass
+            def is_alive(self):
+                return self.alive
+
+        class FakeService:
+            def __init__(self):
+                self.result = False
+            def stop(self):
+                return self.result
+
+        runtime = SupraRuntime(enable_imu=False, enable_camera=False, enable_ml=False)
+        worker = FakeThread()
+        service = FakeService()
+        async def flow():
+            await runtime.start()
+            runtime._camera_thread = worker
+            runtime.ml_worker = service
+            await runtime.stop()
+            failed = runtime.get_system_snapshot()
+            self.assertEqual(failed["system_status"], "shutdown_failed")
+            self.assertEqual(failed["components"]["camera"]["status"], "error")
+            self.assertIn("still alive", failed["components"]["camera"]["error"])
+            self.assertEqual(failed["components"]["ml"]["status"], "error")
+            self.assertIn("ML worker did not stop", failed["components"]["ml"]["error"])
+            self.assertTrue(runtime._started)
+            worker.alive = False
+            service.result = True
+            await runtime.stop()
+            self.assertEqual(runtime.get_system_snapshot()["system_status"], "stopped")
+            self.assertFalse(runtime._started)
+        asyncio.run(flow())
+
+    def test_camera_reader_shutdown_failure_is_component_specific(self):
+        class FailingReader:
+            def __init__(self):
+                self.result = False
+            def stop(self):
+                return self.result
+
+        runtime = SupraRuntime(enable_imu=False, enable_camera=False, enable_ml=False)
+        reader = FailingReader()
+        async def flow():
+            await runtime.start()
+            runtime.reader = reader
+            await runtime.stop()
+            failed = runtime.get_system_snapshot()
+            self.assertEqual(failed["system_status"], "shutdown_failed")
+            self.assertIn("camera reader did not stop", failed["components"]["camera"]["error"])
+            reader.result = True
+            await runtime.stop()
+            recovered = runtime.get_system_snapshot()
+            self.assertEqual(recovered["system_status"], "stopped")
+            self.assertIsNone(recovered["components"]["camera"]["error"])
+        asyncio.run(flow())
+
     def test_shared_imu_instance_is_injected_into_receiver(self):
         captured = []
 
@@ -169,8 +380,12 @@ class RuntimeTests(unittest.TestCase):
             file = path.open("w", newline="", encoding="utf-8")
             writer = csv.DictWriter(file, fieldnames=imu_receiver.CSV_COLUMNS)
             writer.writeheader()
-            runtime = SupraRuntime(enable_imu=True, enable_camera=False,
-                                   imu_host="127.0.0.1", imu_port=port)
+            camera = LocalMjpegServer()
+            runtime = SupraRuntime(
+                enable_imu=True, enable_camera=True, enable_ml=False,
+                camera_url=camera.url, marker_ids=[2],
+                allow_provisional=True, imu_host="127.0.0.1", imu_port=port,
+            )
 
             async def flow():
                 with patch.object(imu_receiver, "create_csv_logger", return_value=(file, writer)):
@@ -181,17 +396,28 @@ class RuntimeTests(unittest.TestCase):
                         async with connect(f"ws://127.0.0.1:{port}") as websocket:
                             await websocket.send(json.dumps(_sample_packet()))
                             for _ in range(100):
-                                if runtime.get_system_snapshot()["imu"]["telemetry"] is not None:
+                                snapshot = runtime.get_system_snapshot()
+                                if (snapshot["imu"]["telemetry"] is not None
+                                        and snapshot["aruco"]["detected"]
+                                        and snapshot["pose"]["markers"]):
                                     break
                                 await asyncio.sleep(0.01)
                             snapshot = runtime.get_system_snapshot()
+                            json.dumps(snapshot, allow_nan=False)
                             self.assertEqual(snapshot["imu"]["telemetry"]["packet_sequence"], 1)
                             self.assertTrue(snapshot["imu"]["connected"])
+                            self.assertTrue(snapshot["camera"]["connected"])
+                            self.assertEqual(snapshot["aruco"]["markers"][0]["marker_id"], 2)
+                            self.assertTrue(snapshot["pose"]["markers"][0]["valid"])
+                            self.assertFalse(snapshot["pose"]["calibration_accepted"])
                     finally:
                         await runtime.stop()
                 file.close()
 
-            asyncio.run(flow())
+            try:
+                asyncio.run(flow())
+            finally:
+                camera.close()
             with path.open("r", newline="", encoding="utf-8") as csv_file:
                 rows = list(csv.DictReader(csv_file))
             self.assertEqual(len(rows), 1)
@@ -262,6 +488,11 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(snapshot["components"]["camera"]["status"], "running")
             self.assertEqual(snapshot["components"]["ml"]["status"], "error")
             self.assertIn("torch unavailable", snapshot["ml"]["error"])
+            self.assertEqual(snapshot["ml"]["model_type"], "solnet_binary")
+            self.assertEqual(snapshot["ml"]["model_status"], "error")
+            self.assertTrue(snapshot["ml"]["model_path"].endswith(
+                "fold_05\\solnet_binary_fold_05_best.pth"
+            ))
         finally:
             asyncio.run(runtime.stop())
 

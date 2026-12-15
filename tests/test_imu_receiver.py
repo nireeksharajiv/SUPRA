@@ -3,12 +3,15 @@
 import asyncio
 import copy
 import csv
+from datetime import datetime
 import importlib.util
+import io
 import json
 import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 from websockets.asyncio.client import connect
 from websockets.asyncio.server import serve
@@ -46,7 +49,48 @@ def _sample_packet(include_bias=True, seq=1):
     }
 
 
+class _TrackingFile:
+    def __init__(self):
+        self.buffer = io.StringIO()
+        self.flush_count = 0
+        self.closed = False
+
+    def write(self, value):
+        return self.buffer.write(value)
+
+    def flush(self):
+        self.flush_count += 1
+        self.buffer.flush()
+
+    def close(self):
+        self.closed = True
+        self.buffer.close()
+
+
+class _PacketSocket:
+    remote_address = ("local-test", 1)
+
+    def __init__(self, packets=()):
+        self.packets = list(packets)
+
+    def __aiter__(self):
+        self._iterator = iter(self.packets)
+        return self
+
+    async def __anext__(self):
+        try:
+            return self._iterator.__next__()
+        except StopIteration:
+            raise StopAsyncIteration
+
+
 class TestImuReceiverValidation(unittest.TestCase):
+    def test_rejects_huge_integer_sensor_values_cleanly(self):
+        pkt = _sample_packet()
+        pkt["accelerometer"]["values"][0] = 10 ** 10000
+        with self.assertRaises(ValueError):
+            IR.validate_message(pkt)
+
     def test_accepts_uncalibrated_packet_with_bias(self):
         pkt = _sample_packet(include_bias=True)
         validated = IR.validate_message(pkt)
@@ -118,6 +162,85 @@ class TestImuReceiverValidation(unittest.TestCase):
 
 
 class TestImuReceiverCsvAndWebsocket(unittest.TestCase):
+    def test_create_csv_logger_never_overwrites_timestamp_collision(self):
+        fixed_time = datetime(2026, 12, 15, 1, 2, 3, 456789)
+        datetime_mock = Mock()
+        datetime_mock.now.return_value = fixed_time
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_dir = Path(tmpdir)
+            existing_path = log_dir / "imu_20261215_010203_456789.csv"
+            existing_path.write_text("preserve this log", encoding="utf-8")
+            with patch.object(IR, "LOG_DIR", log_dir), patch.object(IR, "datetime", datetime_mock):
+                csv_file, writer = IR.create_csv_logger()
+            try:
+                self.assertNotEqual(Path(csv_file.name), existing_path)
+                self.assertEqual(Path(csv_file.name).name,
+                                 "imu_20261215_010203_456789_1.csv")
+                self.assertEqual(existing_path.read_text(encoding="utf-8"),
+                                 "preserve this log")
+            finally:
+                csv_file.close()
+
+    def _run_fake_client(self, packets=(), **overrides):
+        async def flow():
+            tracking_file = _TrackingFile()
+            writer = csv.DictWriter(tracking_file, fieldnames=IR.CSV_COLUMNS)
+            writer.writeheader()
+
+            class Telemetry:
+                def __init__(self):
+                    self.connected = False
+                    self.updates = 0
+                def mark_connected(self):
+                    self.connected = True
+                    return True
+                def mark_disconnected(self):
+                    self.connected = False
+                def update(self, _data):
+                    self.updates += 1
+
+            telemetry = Telemetry()
+            with patch.object(IR, "CSV_FLUSH_PACKET_THRESHOLD", overrides.get("threshold", 50)), \
+                    patch.object(IR, "CSV_FLUSH_INTERVAL_SECONDS", overrides.get("interval", 1.0)):
+                await IR.handle_client(
+                    _PacketSocket(json.dumps(packet) for packet in packets),
+                    tracking_file, writer, telemetry,
+                )
+            return tracking_file, telemetry
+        return asyncio.run(flow())
+
+    def test_csv_flushes_after_packet_threshold(self):
+        tracked, telemetry = self._run_fake_client(
+            [_sample_packet(seq=1), _sample_packet(seq=2)], threshold=2,
+        )
+        self.assertEqual(telemetry.updates, 2)
+        self.assertGreaterEqual(tracked.flush_count, 2)  # threshold and disconnect
+
+    def test_csv_flushes_after_time_interval(self):
+        tracked, telemetry = self._run_fake_client(
+            [_sample_packet(seq=1)], interval=0.0,
+        )
+        self.assertEqual(telemetry.updates, 1)
+        self.assertGreaterEqual(tracked.flush_count, 2)  # interval and disconnect
+
+    def test_csv_flushes_on_disconnect(self):
+        tracked, telemetry = self._run_fake_client()
+        self.assertEqual(tracked.flush_count, 1)
+        self.assertFalse(telemetry.connected)
+
+    def test_csv_flushes_and_closes_on_receiver_shutdown(self):
+        async def flow():
+            tracked = _TrackingFile()
+            writer = csv.DictWriter(tracked, fieldnames=IR.CSV_COLUMNS)
+            writer.writeheader()
+            stop_event = asyncio.Event()
+            stop_event.set()
+            with patch.object(IR, "create_csv_logger", return_value=(tracked, writer)):
+                await IR.serve_receiver(IMUTelemetryService(), "127.0.0.1", 0, stop_event)
+            self.assertEqual(tracked.flush_count, 1)
+            self.assertTrue(tracked.closed)
+        asyncio.run(flow())
+
     def test_writes_six_magnetometer_columns_and_legacy_blank_bias(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             csv_path = Path(tmpdir) / "test_imu.csv"

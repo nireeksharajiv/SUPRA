@@ -47,6 +47,9 @@ class SupraRuntime:
         inference_interval: float = 1.0,
         imu_host: str = "0.0.0.0",
         imu_port: int = 8765,
+        camera_frame_stale_after_seconds: float = 1.0,
+        aruco_stale_after_seconds: float = 1.0,
+        pose_stale_after_seconds: float = 1.0,
         reader_factory: Callable[..., Any] | None = None,
         detector_factory: Callable[..., Any] | None = None,
         camera_model_factory: Callable[..., Any] | None = None,
@@ -70,7 +73,11 @@ class SupraRuntime:
         self.pose_estimator_factory = pose_estimator_factory
         self.classifier_factory, self.worker_factory = classifier_factory, worker_factory
 
-        self.state = IntegrationState()
+        self.state = IntegrationState(
+            camera_frame_stale_after_seconds=camera_frame_stale_after_seconds,
+            aruco_stale_after_seconds=aruco_stale_after_seconds,
+            pose_stale_after_seconds=pose_stale_after_seconds,
+        )
         self.imu_service: IMUTelemetryService | None = None
         self.reader = None
         self.detector = None
@@ -85,7 +92,11 @@ class SupraRuntime:
         self._frames_skipped = 0
         self._process_times: deque[float] = deque()
         self._last_camera_error: str | None = None
+        self._ml_model_type = "solnet_binary"
+        self._ml_model_path: str | None = None
         self._started = False
+        self._shutdown_lock = asyncio.Lock()
+        self._shutdown_errors: dict[str, str] = {}
 
     async def start(self) -> None:
         if self._started:
@@ -130,7 +141,8 @@ class SupraRuntime:
                 await asyncio.to_thread(self._start_ml)
             else:
                 self.state.update_ml(None, "ML requires an available camera pipeline",
-                                     enabled=True, running=False)
+                                     enabled=True, running=False,
+                                     model_type=self._ml_model_type, model_status="error")
 
     def _imu_finished(self, task: asyncio.Task) -> None:
         if task.cancelled():
@@ -223,15 +235,31 @@ class SupraRuntime:
             self.state.set_component("aruco", "error", message)
             logger.exception("Camera component failed to start")
             if self.enable_ml:
-                self.state.update_ml(None, message, enabled=True, running=False)
+                self.state.update_ml(None, message, enabled=True, running=False,
+                                     model_type=self._ml_model_type, model_status="error",
+                                     model_path=self._ml_model_path)
 
     def _start_ml(self) -> None:
+        try:
+            from ml.config import get_solnet_binary_live_model_path
+            self._ml_model_path = str(get_solnet_binary_live_model_path())
+        except Exception as exc:
+            logger.warning("Could not resolve configured ML checkpoint: %s", exc)
+        self.state.set_component("ml", "loading", details={
+            "model_type": self._ml_model_type, "model_path": self._ml_model_path,
+        })
+        self.state.update_ml(None, enabled=True, running=False,
+                             model_type=self._ml_model_type, model_status="loading",
+                             model_path=self._ml_model_path)
         try:
             if self.classifier_factory:
                 classifier = self.classifier_factory()
             else:
                 from ml.inference import SolNetBinaryClassifier
                 classifier = SolNetBinaryClassifier()
+            self._ml_model_type = getattr(classifier, "model_type", self._ml_model_type)
+            classifier_path = getattr(classifier, "model_path", None)
+            self._ml_model_path = str(classifier_path) if classifier_path is not None else None
             if self.worker_factory:
                 self.ml_worker = self.worker_factory(
                     self.reader, classifier=classifier,
@@ -244,7 +272,8 @@ class SupraRuntime:
                     inference_interval=self.inference_interval,
                 )
             self.ml_worker.start()
-            self.state.update_ml(None, enabled=True, running=True)
+            self.state.update_ml(None, enabled=True, running=True,
+                                 model_type=self._ml_model_type, model_path=self._ml_model_path)
             self._ml_monitor_thread = threading.Thread(
                 target=self._ml_monitor_loop, name="SUPRA-ML-Monitor", daemon=True,
             )
@@ -252,7 +281,9 @@ class SupraRuntime:
             logger.info("Optional SolNet binary inference worker started")
         except Exception as exc:
             message = f"{type(exc).__name__}: {exc}"
-            self.state.update_ml(None, message, enabled=True, running=False)
+            self.state.update_ml(None, message, enabled=True, running=False,
+                                 model_type=self._ml_model_type, model_status="error",
+                                 model_path=self._ml_model_path)
             logger.exception("Optional ML component failed to start; other services continue")
 
     def _ml_monitor_loop(self) -> None:
@@ -262,9 +293,14 @@ class SupraRuntime:
                 self.state.update_ml(
                     status.get("latest_result"), error=status.get("last_error"),
                     enabled=True, running=status.get("running", False),
+                    model_type=self._ml_model_type,
+                    model_status="ready" if status.get("running") else "error",
+                    model_path=self._ml_model_path,
                 )
             except Exception as exc:
-                self.state.update_ml(None, f"{type(exc).__name__}: {exc}", enabled=True)
+                self.state.update_ml(None, f"{type(exc).__name__}: {exc}", enabled=True,
+                                     model_type=self._ml_model_type, model_status="error",
+                                     model_path=self._ml_model_path)
 
     def _camera_loop(self) -> None:
         from src.markers.aruco_pose import ImageSizeMismatchError
@@ -286,6 +322,10 @@ class SupraRuntime:
                     "frames_received": stats.get("frames_received", 0),
                     "last_stream_error": stats.get("last_error"),
                     "buffer_peak_bytes": stats.get("buffer_peak_bytes"),
+                    **({
+                        "frame_arrival_monotonic_s": packet.arrival_mono,
+                        "last_frame_arrival_utc": _utc_from_epoch(packet.arrival_time),
+                    } if packet is not None else {}),
                 })
                 if packet is None:
                     continue
@@ -356,55 +396,109 @@ class SupraRuntime:
                 self._camera_stop.wait(0.1)
 
     async def stop(self) -> None:
-        if not self._started:
-            return
-        self.state.set_system_status("stopping")
-        self._camera_stop.set()
-        if self.ml_worker is not None:
-            try:
-                await asyncio.to_thread(self.ml_worker.stop)
-            except Exception as exc:
-                self.state.set_component("ml", "error", f"shutdown: {exc}")
-                logger.exception("ML worker shutdown failed")
-        if self.reader is not None:
-            try:
-                await asyncio.to_thread(self.reader.stop)
-            except Exception as exc:
-                self.state.set_component("camera", "error", f"shutdown: {exc}")
-                logger.exception("Camera reader shutdown failed")
-        if self._camera_thread is not None:
-            await asyncio.to_thread(self._camera_thread.join, 3.0)
-        if self._ml_monitor_thread is not None:
-            await asyncio.to_thread(self._ml_monitor_thread.join, 1.0)
-        if self._imu_stop is not None:
-            self._imu_stop.set()
-        if self._imu_task is not None:
-            await asyncio.gather(self._imu_task, return_exceptions=True)
-        for name in ("imu", "camera", "aruco", "pose", "ml"):
-            component = self.state.get_system_snapshot()["components"].get(name, {})
-            if component.get("status") not in ("disabled", "error"):
-                self.state.set_component(name, "stopped", component.get("error"))
-        self.state.set_system_status("stopped")
-        self._started = False
-        logger.info("SUPRA runtime stopped")
+        async with self._shutdown_lock:
+            if not self._started:
+                return
+            self.state.set_system_status("stopping")
+            self._camera_stop.set()
+            unconfirmed: set[str] = set()
+
+            async def stop_service(name: str, service: Any, failure_status: str) -> None:
+                if service is None:
+                    return
+                try:
+                    result = await asyncio.to_thread(service.stop)
+                    if result is False:
+                        raise TimeoutError(f"{name} did not stop before its timeout")
+                    worker_thread = getattr(service, "_thread", None)
+                    if worker_thread is not None and worker_thread.is_alive():
+                        raise TimeoutError(f"{name} thread is still alive after stop")
+                except Exception as exc:
+                    unconfirmed.add(failure_status)
+                    message = f"shutdown: {type(exc).__name__}: {exc}"
+                    self._shutdown_errors[failure_status] = message
+                    self.state.set_component(failure_status, "error", message)
+                    logger.exception("%s shutdown failed", name)
+
+            await stop_service("ML worker", self.ml_worker, "ml")
+            await stop_service("camera reader", self.reader, "camera")
+
+            for name, worker, timeout, component in (
+                ("camera processor", self._camera_thread, 3.0, "camera"),
+                ("ML monitor", self._ml_monitor_thread, 1.0, "ml"),
+            ):
+                if worker is None:
+                    continue
+                try:
+                    await asyncio.to_thread(worker.join, timeout)
+                    if worker.is_alive():
+                        raise TimeoutError(f"{name} thread is still alive after {timeout:g}s")
+                except Exception as exc:
+                    unconfirmed.add(component)
+                    message = f"shutdown: {type(exc).__name__}: {exc}"
+                    self._shutdown_errors[component] = message
+                    self.state.set_component(component, "error", message)
+                    logger.exception("%s shutdown failed", name)
+
+            if self._imu_stop is not None:
+                self._imu_stop.set()
+            if self._imu_task is not None:
+                try:
+                    results = await asyncio.gather(self._imu_task, return_exceptions=True)
+                    if results and isinstance(results[0], BaseException) \
+                            and not self._imu_task.cancelled():
+                        error = results[0]
+                        message = f"shutdown: {type(error).__name__}: {error}"
+                        self.state.set_component("imu", "error", message)
+                        logger.error("IMU receiver ended with an error during shutdown: %s", message)
+                except Exception as exc:
+                    unconfirmed.add("imu")
+                    message = f"shutdown: {type(exc).__name__}: {exc}"
+                    self._shutdown_errors["imu"] = message
+                    self.state.set_component("imu", "error", message)
+                    logger.exception("IMU receiver shutdown failed")
+
+            current = self.state.get_system_snapshot()["components"]
+            for name in ("imu", "camera", "aruco", "pose", "ml"):
+                component = current.get(name, {})
+                if name not in unconfirmed and name in self._shutdown_errors:
+                    self._shutdown_errors.pop(name, None)
+                    self.state.set_component(name, "stopped", error=None)
+                    continue
+                if component.get("status") not in ("disabled", "error"):
+                    self.state.set_component(name, "stopped", component.get("error"))
+
+            if unconfirmed:
+                self.state.set_system_status("shutdown_failed")
+                # Keep _started set so a caller can safely retry shutdown.
+                logger.error("SUPRA shutdown incomplete for: %s", ", ".join(sorted(unconfirmed)))
+            else:
+                self.state.set_system_status("stopped")
+                self._started = False
+                logger.info("SUPRA runtime stopped")
 
     def get_system_snapshot(self) -> dict[str, Any]:
         if self.imu_service is not None:
             self.state.update_imu(self.imu_service.get_snapshot(), enabled=self.enable_imu)
-        if self.ml_worker is not None:
+        if self.ml_worker is not None and "ml" not in self._shutdown_errors:
             try:
                 status = self.ml_worker.get_status()
                 self.state.update_ml(status.get("latest_result"), status.get("last_error"),
-                                     enabled=True, running=status.get("running", False))
+                                     enabled=True, running=status.get("running", False),
+                                     model_type=self._ml_model_type,
+                                     model_status="ready" if status.get("running") else "error",
+                                     model_path=self._ml_model_path)
             except Exception as exc:
-                self.state.update_ml(None, f"{type(exc).__name__}: {exc}", enabled=True)
+                self.state.update_ml(None, f"{type(exc).__name__}: {exc}", enabled=True,
+                                     model_type=self._ml_model_type, model_status="error",
+                                     model_path=self._ml_model_path)
         return self.state.get_system_snapshot()
 
     def get_imu_snapshot(self) -> dict[str, Any]:
         if self.imu_service is None:
             return {"enabled": self.enable_imu, "connected": False, "fresh": False,
                     "last_packet_age_ms": None, "telemetry": None}
-        return self.imu_service.get_snapshot()
+        return {"enabled": self.enable_imu, **self.imu_service.get_snapshot()}
 
     def get_camera_status(self) -> dict[str, Any]:
         return self.get_system_snapshot()["camera"]

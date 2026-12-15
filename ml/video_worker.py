@@ -82,14 +82,19 @@ class SUPRAVideoWorker:
         logger.info("SUPRA ML worker started.")
 
     def stop(self, timeout: float = 5.0):
-        """Stop the ML worker without stopping the camera reader."""
+        """Stop the ML worker and report whether its thread actually ended."""
 
         self._stop_event.set()
 
         if self._thread:
             self._thread.join(timeout=timeout)
+        stopped = self._thread is None or not self._thread.is_alive()
 
-        logger.info("SUPRA ML worker stopped.")
+        if stopped:
+            logger.info("SUPRA ML worker stopped.")
+        else:
+            logger.warning("SUPRA ML worker did not stop within %.1f seconds.", timeout)
+        return stopped
 
     def _run(self):
         """Wait out the interval, then classify the newest unprocessed frame."""
