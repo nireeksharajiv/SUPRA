@@ -4,6 +4,7 @@ import type { GpsLatestResponse } from '../../types/api'
 import { Card } from '../common/DashboardPanel'
 import { StatusPill, type StatusTone } from '../common/StatusBadge'
 import { StatTile } from '../common/StatTile'
+import { formatIsoTimestamp, formatMetric } from '../common/statusHelpers'
 
 export interface GpsTelemetryPanelProps {
   gpsLatest: GpsLatestResponse | null
@@ -94,6 +95,32 @@ export function GpsTelemetryPanel({ gpsLatest, gpsLatestError }: GpsTelemetryPan
           <dl className="flex flex-col gap-2">
             <StatTile label="Latitude" value={formatCoordinate(coordinates.latitude, 'N', 'S')} />
             <StatTile label="Longitude" value={formatCoordinate(coordinates.longitude, 'E', 'W')} />
+            <div className="grid grid-cols-2 gap-2">
+              <StatTile
+                variant="technical"
+                label="Altitude"
+                value={formatMetric(gpsLatest?.altitude_m, 1, ' m')}
+              />
+              <StatTile
+                variant="technical"
+                label="Accuracy"
+                value={
+                  gpsLatest?.accuracy_m != null
+                    ? `± ${formatMetric(gpsLatest.accuracy_m, 0, ' m')}`
+                    : '—'
+                }
+              />
+              <StatTile
+                variant="technical"
+                label="Speed"
+                value={formatMetric(gpsLatest?.speed_mps, 1, ' m/s')}
+              />
+              <StatTile
+                variant="technical"
+                label="Received at"
+                value={formatIsoTimestamp(gpsLatest?.last_update_timestamp_utc)}
+              />
+            </div>
           </dl>
           <div className="flex items-center gap-3">
             <button

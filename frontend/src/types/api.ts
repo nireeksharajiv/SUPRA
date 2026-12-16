@@ -230,6 +230,8 @@ export interface MlLatestResult {
   classify_ms: number
   model_inference_ms: number | null
   arrival_to_result_ms: number
+  /** Seconds since the result was produced, measured when status was read. */
+  result_age_s?: number | null
 }
 
 export interface MlStatusSnapshot {
@@ -323,6 +325,8 @@ export interface GpsLatestResponse {
   longitude: number | null
   altitude_m: number | null
   accuracy_m: number | null
+  /** Ground speed in m/s; null when the phone does not report it. */
+  speed_mps?: number | null
   fix_status: string | null
   connection_status: string
   receiver_status: string

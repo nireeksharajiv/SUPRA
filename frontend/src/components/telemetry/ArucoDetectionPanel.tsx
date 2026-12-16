@@ -25,12 +25,16 @@ function MarkerRow({
     ['Centre', `${detection.center_px.map((n) => n.toFixed(1)).join(', ')} px`],
     ['Side', `${detection.mean_side_px.toFixed(1)} px`],
     ['Area', `${detection.area_px.toFixed(0)} px²`],
+    [
+      'Corners',
+      `${detection.corners_px.map((pt) => `(${pt.map((n) => n.toFixed(0)).join(', ')})`).join(' ')} px`,
+    ],
   ]
   if (pose) {
     details.push(
-      ['Distance (camera)', formatMetric(pose.distance_m, 3, ' m')],
-      ['tvec_m (camera)', formatVector(pose.tvec_m)],
-      ['Tilt', formatMetric(pose.tilt_deg, 1, '°')],
+      ['Distance (camera)', pose.valid ? formatMetric(pose.distance_m, 3, ' m') : 'rejected'],
+      ['tvec_m (camera)', pose.valid ? formatVector(pose.tvec_m) : 'rejected'],
+      ['Tilt', pose.valid ? formatMetric(pose.tilt_deg, 1, '°') : 'rejected'],
       ['Reprojection RMS', formatMetric(pose.reprojection_rms_px, 2, ' px')],
       ['Ambiguity', formatMetric(pose.ambiguity_ratio, 2)],
     )

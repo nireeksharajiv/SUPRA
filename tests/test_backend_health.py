@@ -228,13 +228,26 @@ class TestBackendCalibrationsEndpoint(unittest.TestCase):
         body = response.json()
         self.assertTrue(body["directory_exists"])
         self.assertEqual(body["results_dir"], "data/calibration/results")
-        self.assertEqual(body["total_runs"], 5)
-        self.assertEqual(body["accepted_count"], 0)
-        self.assertEqual(body["failed_count"], 5)
-        self.assertEqual(body["provisional_count"], 5)
+        # Only these five runs are tracked in Git; a computer may hold further, ignored runs.
+        tracked = {
+            "20261211_115747_run1",
+            "20261211_122924_run1",
+            "20261211_143955_20261211_145152",
+            "20261211_143955_20261211_145210",
+            "20261212_180800_20261212_181749",
+        }
+        runs = {run["run_id"]: run for run in body["runs"]}
+        self.assertLessEqual(tracked, set(runs))
+        for run_id in tracked:
+            self.assertTrue(runs[run_id]["failed"], run_id)
+            self.assertTrue(runs[run_id]["provisional"], run_id)
+            self.assertFalse(runs[run_id]["accepted"], run_id)
+        self.assertEqual(body["total_runs"], len(runs))
+        self.assertEqual(body["accepted_count"], sum(run["accepted"] for run in body["runs"]))
+        self.assertEqual(body["failed_count"], sum(run["failed"] for run in body["runs"]))
+        self.assertEqual(body["provisional_count"], sum(run["provisional"] for run in body["runs"]))
 
-        latest = body["runs"][0]
-        self.assertEqual(latest["run_id"], "20261212_180800_20261212_181749")
+        latest = runs["20261212_180800_20261212_181749"]
         self.assertEqual(latest["quality_status"], "FAIL")
         self.assertFalse(latest["accepted"])
         self.assertTrue(latest["failed"])

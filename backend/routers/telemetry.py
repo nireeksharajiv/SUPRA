@@ -99,6 +99,7 @@ def get_gps_latest(request: Request) -> dict:
         "longitude": latest.get("longitude"),
         "altitude_m": latest.get("altitude_m"),
         "accuracy_m": latest.get("accuracy_m"),
+        "speed_mps": latest.get("speed_mps"),
         "fix_status": latest.get("fix_status"),
         "connection_status": status["connection_status"],
         "receiver_status": status["receiver_status"],

@@ -58,6 +58,7 @@ class TestBackendGps(unittest.TestCase):
         self.assertFalse(latest_body["available"])
         self.assertIsNone(latest_body["latitude"])
         self.assertIsNone(latest_body["longitude"])
+        self.assertIsNone(latest_body["speed_mps"])
         self.assertFalse(latest_body["is_fresh"])
 
     def test_phone_connection_valid_fix_and_disconnect(self) -> None:
@@ -76,6 +77,7 @@ class TestBackendGps(unittest.TestCase):
                 self.assertEqual(latest["longitude"], 67.89)
                 self.assertEqual(latest["altitude_m"], 123.4)
                 self.assertEqual(latest["accuracy_m"], 4.5)
+                self.assertEqual(latest["speed_mps"], 2.0)
                 self.assertEqual(latest["fix_status"], "fix")
                 self.assertEqual(latest["connection_status"], "connected")
                 self.assertTrue(latest["is_fresh"])

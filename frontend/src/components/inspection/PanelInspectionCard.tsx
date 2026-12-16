@@ -2,6 +2,7 @@ import type { ReactNode } from 'react'
 import { AlertTriangle, CheckCircle2, CircleHelp, CloudFog } from 'lucide-react'
 import type { MlPredictionSnapshot, MlStatusSnapshot } from '../../types/api'
 import { Card } from '../common/DashboardPanel'
+import { formatMetric } from '../common/statusHelpers'
 import { StatusPill, type StatusTone } from '../common/StatusBadge'
 
 export interface PanelInspectionCardProps {
@@ -205,7 +206,9 @@ export function PanelInspectionCard({
         </div>
         <ProbabilityBars classes={classes} prediction={prediction} />
         <p className="text-caption text-ink-2 tabular-nums">
-          Model: {prediction.model_type ?? mode} · {ml.inferences_completed} inferences
+          Model: {prediction.model_type ?? mode} · {ml.inferences_completed} inferences ·{' '}
+          {formatMetric(ml.latest_result?.model_inference_ms, 0, ' ms')} · result{' '}
+          {formatMetric(ml.latest_result?.result_age_s, 1, ' s')} old
         </p>
       </>
     )

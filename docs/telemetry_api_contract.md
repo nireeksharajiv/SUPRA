@@ -44,7 +44,7 @@ and telemetry snapshots use locks and return defensive copies suitable for
 JSON serialization.
 
 The GPS endpoints return the latest state with `connection_status`, `fix_status`,
-position and accuracy fields, receipt time, age, `packet_fresh`, `is_fresh`, and
+position, accuracy and speed fields, receipt time, age, `packet_fresh`, `is_fresh`, and
 `is_stale`. `/api/gps/latest` places the position fields at the top level;
 before a fix they are null. Previously received positions can remain visible
 after disconnect or staleness, so clients must check `is_fresh` before treating
