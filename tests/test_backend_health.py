@@ -228,7 +228,7 @@ class TestBackendCalibrationsEndpoint(unittest.TestCase):
         body = response.json()
         self.assertTrue(body["directory_exists"])
         self.assertEqual(body["results_dir"], "data/calibration/results")
-        # Only these five runs are tracked in Git; a computer may hold further, ignored runs.
+        # These five failed runs are tracked in Git; other runs, such as the accepted k3, may exist.
         tracked = {
             "20261211_115747_run1",
             "20261211_122924_run1",
