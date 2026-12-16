@@ -1,5 +1,6 @@
 import type {
   CalibrationsResponse,
+  GpsLatestResponse,
   HealthResponse,
   ImuHistoryResponse,
   ImuLatestResponse,
@@ -65,6 +66,10 @@ export function fetchImuHistory(
     ...options,
     query: { limit },
   })
+}
+
+export function fetchGpsLatest(options?: ApiCallOptions): Promise<GpsLatestResponse> {
+  return requestJson<GpsLatestResponse>('/api/gps/latest', options)
 }
 
 export interface VideoStreamUrlOptions {

@@ -195,10 +195,12 @@ does not invent or expose a second network API.
 
 ## GPS integration status
 
-SUPRA now includes an optional serial NMEA 0183 receiver in
-`supra_core.telemetry.gps_receiver`. It parses GP/GN GGA and RMC sentences and
-publishes paired validated fixes through the existing TelemetryState callback.
-Injected WebSocket receiver modules remain supported. GPS is disabled by
+SUPRA includes an optional serial NMEA 0183 receiver in
+`supra_core.telemetry.gps_receiver` and a JSON WebSocket receiver in
+`supra_core.telemetry.gps_websocket` for the Android sender. The latter listens
+on port 8766 and publishes validated packets through the existing TelemetryState
+callback. The serial receiver parses GP/GN GGA and RMC sentences. Existing
+injected WebSocket receiver modules remain supported. GPS is disabled by
 default; enable it with `--enable-gps --gps-config config/gps_config.json` and
 set the actual serial port and matching baud rate in that file. The sample
 configuration leaves GPS disabled and the port unset. `pyserial>=3.5,<4` is
@@ -207,6 +209,29 @@ parsing tests do not need it. The runtime publishes snapshots through `get_gps_s
 `get_system_snapshot()["gps"]`. See
 [telemetry_api_contract.md](telemetry_api_contract.md) for field meanings,
 freshness and limitations. No physical GPS module or fix has been validated.
+For standalone runtime development (without FastAPI), Android JSON can be
+received with `python tools/run_supra.py --no-imu --no-camera --gps-websocket`
+or `python tools/telemetry_service.py --gps-websocket`; use ADB reverse for
+port 8766 when the phone connects to `127.0.0.1`. Do not run either standalone
+receiver while FastAPI owns port 8766.
+
+For the Android app with FastAPI, start only the backend and run
+`adb reverse tcp:8000 tcp:8000` and `adb reverse tcp:8766 tcp:8766` before
+opening the app. USB IMU uses FastAPI's `/ws/telemetry` route on port 8000; GPS
+uses the FastAPI lifespan-owned receiver on port 8766. The Android app requests
+fine and coarse permissions: fine allows GPS and network providers, while
+coarse-only permission uses the network provider. Cached fixes are shown only
+as cached and are not transmitted as fresh measurements. The app displays
+`Waiting for GPS location` until a valid live fix arrives.
+
+When using the FastAPI backend, its lifespan starts the GPS WebSocket receiver
+on port 8766 and serves `/api/gps/status` and `/api/gps/latest` on the HTTP
+server. The existing IMU FastAPI WebSocket route remains `/ws/telemetry` on the
+HTTP listener at port 8000. For LAN mode, bind FastAPI to `0.0.0.0`, allow
+inbound TCP 8000 and 8766 through Windows Firewall on the trusted local
+network, and build Android with `-PsupraBackendMode=lan`
+`-PsupraBackendHost=<current-laptop-LAN-IP>`. Do not hardcode the LAN address
+in source.
 ## Limitations and extension points
 
 - Android IMU reception has not been verified against physical phone traffic

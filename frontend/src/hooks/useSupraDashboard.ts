@@ -3,6 +3,7 @@ import { formatApiError, isAbortError } from '../api/client'
 import {
   fetchCalibrations,
   fetchHealth,
+  fetchGpsLatest,
   fetchImuHistory,
   fetchImuLatest,
   fetchImuStatus,
@@ -14,6 +15,7 @@ import {
 import type {
   CalibrationsResponse,
   HealthResponse,
+  GpsLatestResponse,
   ImuHistoryResponse,
   ImuLatestResponse,
   ImuStatusResponse,
@@ -30,6 +32,7 @@ export const DEFAULT_PIPELINE_INTERVAL_MS = 1_000
 export const DEFAULT_IMU_STATUS_INTERVAL_MS = 1_000
 export const DEFAULT_IMU_LATEST_INTERVAL_MS = 1_000
 export const DEFAULT_IMU_HISTORY_INTERVAL_MS = 1_000
+export const DEFAULT_GPS_LATEST_INTERVAL_MS = 1_000
 
 export interface UseSupraDashboardOptions {
   enabled?: boolean
@@ -40,6 +43,7 @@ export interface UseSupraDashboardOptions {
   imuStatusIntervalMs?: number
   imuLatestIntervalMs?: number
   imuHistoryIntervalMs?: number
+  gpsLatestIntervalMs?: number
   pollCalibrations?: boolean
   pollImuLatest?: boolean
   pollImuHistory?: boolean
@@ -53,6 +57,7 @@ export interface UseSupraDashboardResult {
   pipeline: UsePollingResult<PipelineStatusResponse>
   imuStatus: UsePollingResult<ImuStatusResponse>
   imuLatest: UsePollingResult<ImuLatestResponse>
+  gpsLatest: UsePollingResult<GpsLatestResponse>
   imuHistory: UsePollingResult<ImuHistoryResponse>
   startPipeline: (payload?: PipelineStartRequest) => Promise<PipelineStatusResponse | null>
   stopPipeline: () => Promise<PipelineStatusResponse | null>
@@ -78,6 +83,7 @@ export function useSupraDashboard(
     imuStatusIntervalMs = DEFAULT_IMU_STATUS_INTERVAL_MS,
     imuLatestIntervalMs = DEFAULT_IMU_LATEST_INTERVAL_MS,
     imuHistoryIntervalMs = DEFAULT_IMU_HISTORY_INTERVAL_MS,
+    gpsLatestIntervalMs = DEFAULT_GPS_LATEST_INTERVAL_MS,
     pollCalibrations = true,
     pollImuLatest = true,
     pollImuHistory = true,
@@ -118,6 +124,7 @@ export function useSupraDashboard(
     (signal: AbortSignal) => fetchImuHistory(imuHistoryDefaultLimit, { signal }),
     [imuHistoryDefaultLimit],
   )
+  const gpsLatestFetcher = useCallback((signal: AbortSignal) => fetchGpsLatest({ signal }), [])
 
   const health = usePolling<HealthResponse>({
     fetcher: healthFetcher,
@@ -161,6 +168,12 @@ export function useSupraDashboard(
     enabled: enabled && pollImuHistory,
   })
 
+  const gpsLatest = usePolling<GpsLatestResponse>({
+    fetcher: gpsLatestFetcher,
+    intervalMs: gpsLatestIntervalMs,
+    enabled,
+  })
+
   const { setData: setPipelineData, refresh: refreshPipeline } = pipeline
   const { refresh: refreshHealth } = health
   const { refresh: refreshConfig } = config
@@ -168,6 +181,7 @@ export function useSupraDashboard(
   const { refresh: refreshImuStatus } = imuStatus
   const { refresh: refreshImuLatest } = imuLatest
   const { refresh: refreshImuHistory } = imuHistory
+  const { refresh: refreshGpsLatest } = gpsLatest
 
   const triggerStartPipeline = useCallback(
     async (payload?: PipelineStartRequest): Promise<PipelineStatusResponse | null> => {
@@ -256,6 +270,7 @@ export function useSupraDashboard(
       refreshConfig(),
       refreshPipeline(),
       refreshImuStatus(),
+      refreshGpsLatest(),
     ]
     if (pollCalibrations) {
       tasks.push(refreshCalibrations())
@@ -273,6 +288,7 @@ export function useSupraDashboard(
     pollImuLatest,
     refreshCalibrations,
     refreshConfig,
+    refreshGpsLatest,
     refreshHealth,
     refreshImuHistory,
     refreshImuLatest,
@@ -297,6 +313,7 @@ export function useSupraDashboard(
       imuStatus.error ||
       (pollImuLatest && imuLatest.error) ||
       (pollImuHistory && imuHistory.error) ||
+      gpsLatest.error ||
       pipelineActionError,
   )
 
@@ -308,6 +325,7 @@ export function useSupraDashboard(
     imuStatus,
     imuLatest,
     imuHistory,
+    gpsLatest,
     startPipeline: triggerStartPipeline,
     stopPipeline: triggerStopPipeline,
     isStartingPipeline,

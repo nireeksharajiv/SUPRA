@@ -71,6 +71,8 @@ from tools.capture_calibration import DEFAULT_CONFIG, load_config           # no
 TOOL_VERSION = "tools/aruco_live.py v2"
 WINDOW = "SUPRA ArUco detection  (Q/Esc = quit)"
 FPS_WINDOW_S = 2.0          # FPS figures are averaged over the last 2 s
+MARKER_STALE_AFTER_S = 2.0  # older marker and pose readings are never shown as current
+SUPRA_MARKER_IDS = (0, 1, 2, 3, 4)   # the printed SUPRA markers; any other ID is a false detection
 DEFAULT_POSE_LOG_DIR = os.path.join(REPO_ROOT, "data", "logs", "pose")
 
 log = logging.getLogger("supra.tools.aruco_live")
@@ -80,9 +82,27 @@ log = logging.getLogger("supra.tools.aruco_live")
 # Statistics (no GUI, no network - unit-tested)
 # --------------------------------------------------------------------------
 
+def accepted_marker_ids(requested=None):
+    """IDs the detector may report: SUPRA_MARKER_IDS, or the requested subset of them.
+    Raises ValueError when IDs were requested but none is a SUPRA marker."""
+    if requested is None:
+        return list(SUPRA_MARKER_IDS)
+    accepted = [i for i in SUPRA_MARKER_IDS if i in set(requested)]
+    if requested and not accepted:
+        raise ValueError(f"marker IDs {sorted(set(requested))} are not SUPRA markers "
+                         f"(accepted: {list(SUPRA_MARKER_IDS)})")
+    return accepted
+
+
+def is_fresh(seen_mono, now_mono):
+    """True while a reading taken at seen_mono may still be shown as current."""
+    return seen_mono is not None and now_mono - seen_mono <= MARKER_STALE_AFTER_S
+
+
 class IdStats:
     __slots__ = ("frames_seen", "side_sum_px", "last_seen_mono", "detections",
-                 "poses_valid", "poses_invalid", "dist_sum", "dist_sq_sum", "last_pose")
+                 "poses_valid", "poses_invalid", "dist_sum", "dist_sq_sum", "last_pose",
+                 "last_pose_mono")
 
     def __init__(self):
         self.frames_seen = 0        # processed frames in which this ID appeared
@@ -94,6 +114,7 @@ class IdStats:
         self.dist_sum = 0.0         # sums over valid poses, for mean and spread of distance
         self.dist_sq_sum = 0.0
         self.last_pose = None       # latest MarkerPose for this ID
+        self.last_pose_mono = None  # when last_pose was recorded
 
     @property
     def mean_distance_m(self):
@@ -131,6 +152,7 @@ class LiveStats:
         self.per_id = {}
         self._times = collections.deque()      # processing timestamps in the window
         self.current_ids = []
+        self.last_update_mono = None           # when the latest frame was processed
         # Pose (only used when a pose estimator is given)
         self.pose_frames = 0                   # frames with a pose attempt
         self.pose_ms_total = 0.0
@@ -150,6 +172,7 @@ class LiveStats:
         self._account_seq(seq)
         self.processed += 1
         self._times.append(now)
+        self.last_update_mono = now
         self._trim(now)
         self.detect_ms_total += result.elapsed_ms
         self.detect_ms_max = max(self.detect_ms_max, result.elapsed_ms)
@@ -170,6 +193,7 @@ class LiveStats:
 
     def record_poses(self, poses, elapsed_ms):
         """Record the MarkerPose list estimated for the frame just passed to update()."""
+        now = self.clock()
         self.pose_frames += 1
         self.pose_ms_total += elapsed_ms
         self.current_poses = list(poses)
@@ -178,6 +202,7 @@ class LiveStats:
             self.pose_status_counts[pose.status] += 1
             s = self.per_id.setdefault(pose.marker_id, IdStats())
             s.last_pose = pose
+            s.last_pose_mono = now
             if pose.valid:
                 s.poses_valid += 1
                 s.dist_sum += pose.distance_m
@@ -423,17 +448,22 @@ def overlay_lines(stats, reader_state, received_fps, frame_age_s, now_mono, came
     mean_ms = stats.detect_ms_total / stats.processed if stats.processed else 0.0
     lines.append((f"Processed {stats.processed}   skipped {stats.skipped}   "
                   f"detect {mean_ms:.1f} ms avg", (255, 255, 255)))
-    if stats.current_ids:
+    live = is_fresh(stats.last_update_mono, now_mono)
+    if live and stats.current_ids:
         lines.append(("Markers now: " + ", ".join(str(i) for i in stats.current_ids),
                       (0, 255, 0)))
+    elif stats.processed and not live:
+        lines.append(("No current marker reading", (0, 200, 255)))
     elif stats.processed:
         lines.append(("No markers in this frame", (0, 200, 255)))
     for marker_id, s in sorted(stats.per_id.items()):
-        ago = now_mono - s.last_seen_mono if s.last_seen_mono is not None else None
+        if not is_fresh(s.last_seen_mono, now_mono):
+            continue                 # an old reading must not look like a measurement
+        ago = now_mono - s.last_seen_mono
         lines.append((f"id {marker_id}: {stats.detection_rate(marker_id) * 100:5.1f}% of frames, "
                       f"side {s.mean_side_px:.0f} px, last seen {ago:.1f} s ago",
                       (0, 255, 0) if marker_id in stats.current_ids else (200, 200, 200)))
-        if camera is not None and s.last_pose is not None:
+        if camera is not None and is_fresh(s.last_pose_mono, now_mono):
             current = any(p.marker_id == marker_id for p in stats.current_poses)
             colour = ((0, 255, 0) if s.last_pose.valid else (0, 0, 255)) if current else (200, 200, 200)
             lines.append((f"   {fmt_pose(s.last_pose)}", colour))
@@ -527,6 +557,15 @@ def run_live(reader, detector, stats, cv2=None, preview_width=960, seconds=0.0,
     if display:
         cv2.namedWindow(WINDOW, cv2.WINDOW_AUTOSIZE)
     last_seq, canvas_base, last_packet = 0, None, None
+    marked_image = None             # clean copy of the shown frame while markers are drawn on it
+
+    def fit_preview(img):
+        h, w = img.shape[:2]
+        if preview_width and w > preview_width:
+            img = cv2.resize(img, (preview_width, int(round(h * preview_width / w))),
+                             interpolation=cv2.INTER_AREA)
+        return img
+
     latest_ml_result = None
     latest_ml_error = None
     t_end = time.perf_counter() + seconds if seconds and seconds > 0 else None
@@ -560,12 +599,11 @@ def run_live(reader, detector, stats, cv2=None, preview_width=960, seconds=0.0,
                     drawn = draw_detections(image, result)
                     if poses:
                         draw_poses(drawn, poses, pose_estimator.camera, cv2)
-                    h, w = drawn.shape[:2]
-                    if preview_width and w > preview_width:
-                        drawn = cv2.resize(drawn, (preview_width, int(round(h * preview_width / w))),
-                                           interpolation=cv2.INTER_AREA)
-                    canvas_base = drawn
+                    canvas_base = fit_preview(drawn)
+                    marked_image = image if result.markers else None
         now = time.perf_counter()
+        if marked_image is not None and not is_fresh(stats.last_update_mono, now):
+            canvas_base, marked_image = fit_preview(marked_image), None   # frozen: remove drawn markers
         if ml_worker is not None:
             ml_status = ml_worker.get_status()
             if ml_status.get("latest_result") is not None:
@@ -660,7 +698,7 @@ def main(argv=None):
     p.add_argument("--dictionary", default=DEFAULT_DICTIONARY,
                    help=f"ArUco dictionary (default {DEFAULT_DICTIONARY}, as in tools/generate_aruco.py)")
     p.add_argument("--ids", type=parse_ids, default=None,
-                   help="only report these IDs, e.g. 0,1,2,3,4 (others are ignored)")
+                   help="only report these IDs; SUPRA markers 0-4 only (default: all five)")
     p.add_argument("--seconds", type=float, default=0.0,
                    help="stop after this many seconds (default 0 = until Q/Esc)")
     p.add_argument("--no-display", action="store_true",
@@ -710,7 +748,8 @@ def main(argv=None):
         print("--no-display needs --seconds N (there is no window to quit from)")
         return 2
     try:
-        detector = ArucoMarkerDetector(args.dictionary, allowed_ids=args.ids)
+        marker_ids = accepted_marker_ids(args.ids)
+        detector = ArucoMarkerDetector(args.dictionary, allowed_ids=marker_ids)
     except (ValueError, RuntimeError) as exc:
         print(f"ERROR: {exc}")
         return 2
@@ -770,7 +809,7 @@ def main(argv=None):
     root.addHandler(console)
     try:
         log.info("URL %s | dictionary %s | ids %s", url, args.dictionary,
-                 args.ids if args.ids is not None else "all")
+                 marker_ids)
         if pose_estimator is not None:
             cam = pose_estimator.camera
             log.info("Pose ON: %s | calibration %s%s | %dx%d | marker %.4f m | "

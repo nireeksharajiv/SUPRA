@@ -317,6 +317,23 @@ export interface ImuHistoryResponse {
   note: string
 }
 
+export interface GpsLatestResponse {
+  available: boolean
+  latitude: number | null
+  longitude: number | null
+  altitude_m: number | null
+  accuracy_m: number | null
+  fix_status: string | null
+  connection_status: string
+  receiver_status: string
+  status: string
+  last_update_timestamp_utc: string | null
+  data_age_seconds: number | null
+  packet_fresh: boolean
+  is_fresh: boolean
+  is_stale: boolean
+}
+
 export interface FastApiValidationErrorItem {
   loc: Array<string | number>
   msg: string

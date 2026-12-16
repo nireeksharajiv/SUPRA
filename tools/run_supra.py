@@ -52,6 +52,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--gps-receiver", type=Path,
                         default=Path(configured_gps_receiver).expanduser() if configured_gps_receiver else None,
                         help="external GPS receiver module path (or SUPRA_GPS_RECEIVER)")
+    parser.add_argument("--gps-websocket", action="store_true",
+                        help="accept normalized Android GPS JSON over WebSocket port 8766")
     parser.add_argument("--gps-config", type=Path, default=ROOT / "config" / "gps_config.json",
                         help="serial GPS configuration file used with --enable-gps")
     parser.add_argument("--gps-host", default="0.0.0.0")
@@ -69,6 +71,8 @@ async def run(args: argparse.Namespace) -> None:
     )
     if args.gps_receiver is not None:
         gps_module = load_module_from_path("supra_gps_receiver", args.gps_receiver)
+    elif args.gps_websocket:
+        from supra_core.telemetry import gps_websocket as gps_module
     elif args.enable_gps:
         os.environ["SUPRA_GPS_CONFIG"] = str(args.gps_config.expanduser().resolve())
         from supra_core.telemetry import gps_receiver as gps_module

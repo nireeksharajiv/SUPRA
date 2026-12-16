@@ -8,18 +8,29 @@ import {
   type PipelineControlsState,
   type PipelineSyncState,
 } from './components/controls/pipelineConfigSync'
-import type { PipelineStatusResponse } from './types/api'
-import { BottomStatusStrip } from './components/layout/BottomStatusStrip'
+import { MarkerGuidanceCard } from './components/inspection/MarkerGuidanceCard'
+import { PanelInspectionCard } from './components/inspection/PanelInspectionCard'
+import { DiagnosticsSection } from './components/layout/DiagnosticsSection'
 import { TopCommandBar } from './components/layout/TopCommandBar'
-import { ArucoDetectionPanel } from './components/telemetry/ArucoDetectionPanel'
-import { CalibrationDiagnosticsPanel } from './components/telemetry/CalibrationDiagnosticsPanel'
-import { ImuTelemetryPanel } from './components/telemetry/ImuTelemetryPanel'
-import { MlClassificationPanel } from './components/telemetry/MlClassificationPanel'
+import { GpsTelemetryPanel } from './components/telemetry/GpsTelemetryPanel'
+import { ImuSummaryCard } from './components/telemetry/ImuSummaryCard'
 import { LiveVisionPanel } from './components/video/LiveVisionPanel'
+import type { UsePollingResult } from './hooks/usePolling'
 import { useSupraDashboard } from './hooks/useSupraDashboard'
+import { useOperatorSettings } from './lib/operatorSettings'
+import type { PipelineStatusResponse } from './types/api'
+
+/**
+ * Polling keeps its last data after a failed request. Readouts must not present
+ * that as live, so they receive null while the latest request is failing.
+ */
+function currentData<T>(result: UsePollingResult<T>): T | null {
+  return result.error ? null : result.data
+}
 
 function App() {
   const dashboard = useSupraDashboard()
+  const [operatorSettings, updateOperatorSettings] = useOperatorSettings()
   const [syncState, setSyncState] = useState<PipelineSyncState>(createInitialPipelineSyncState)
   const [lastPipelineSnapshot, setLastPipelineSnapshot] = useState<PipelineStatusResponse | null>(
     null,
@@ -55,6 +66,13 @@ function App() {
     [handleUpdateControls],
   )
 
+  const pipeline = currentData(dashboard.pipeline)
+  const health = currentData(dashboard.health)
+  const config = currentData(dashboard.config)
+  const imuStatus = currentData(dashboard.imuStatus)
+  const imuLatest = currentData(dashboard.imuLatest)
+  const imuHistory = currentData(dashboard.imuHistory)
+
   const pipelineStatus = pipelineData?.status ?? 'idle'
   const canEditControls =
     !dashboard.isMutatingPipeline &&
@@ -62,7 +80,7 @@ function App() {
     pipelineStatus !== 'starting' &&
     pipelineStatus !== 'stopping'
 
-  const lastUpdatedAt = latestIsoTimestamp([
+  const updateTimestamps = [
     dashboard.health.lastUpdatedAt,
     dashboard.config.lastUpdatedAt,
     dashboard.calibrations.lastUpdatedAt,
@@ -70,47 +88,51 @@ function App() {
     dashboard.imuStatus.lastUpdatedAt,
     dashboard.imuLatest.lastUpdatedAt,
     dashboard.imuHistory.lastUpdatedAt,
-  ])
-
-  const isRefreshingAny =
-    dashboard.health.isRefreshing ||
-    dashboard.config.isRefreshing ||
-    dashboard.calibrations.isRefreshing ||
-    dashboard.pipeline.isRefreshing ||
-    dashboard.imuStatus.isRefreshing ||
-    dashboard.imuLatest.isRefreshing ||
-    dashboard.imuHistory.isRefreshing
+    dashboard.gpsLatest.lastUpdatedAt,
+  ]
 
   return (
-    <div className="supra-grid-bg flex min-h-screen flex-col bg-[#050A14] text-[#EAF4FF]">
+    <div className="min-h-screen bg-canvas">
       <TopCommandBar
-        health={dashboard.health.data}
+        health={health}
         healthError={dashboard.health.error}
         healthLoading={dashboard.health.isLoading}
-        config={dashboard.config.data}
-        pipeline={dashboard.pipeline.data}
-        imuStatus={dashboard.imuStatus.data}
+        config={dashboard.pipeline.error ? null : config}
+        pipeline={pipeline}
+        imuStatus={imuStatus}
         imuError={dashboard.imuStatus.error}
-        isRefreshing={isRefreshingAny}
-        onRefreshAll={() => {
-          void dashboard.refreshAll()
-        }}
+        updateTimestamps={updateTimestamps}
+        onRefreshAll={dashboard.refreshAll}
       />
 
-      <main className="mx-auto flex w-full max-w-[1680px] flex-1 flex-col gap-5 px-4 py-5 sm:px-6">
-        {/* Main Vision & Controls Grid */}
-        <div className="grid grid-cols-1 gap-5 xl:grid-cols-12">
-          <div className="min-w-0 xl:col-span-8">
+      <main className="mx-auto flex max-w-[1600px] flex-col gap-4 px-4 py-4 sm:gap-6 sm:px-6 sm:py-6">
+        <div className="grid grid-cols-1 gap-4 sm:gap-6 lg:grid-cols-12">
+          <div className="min-w-0 lg:col-span-7 xl:col-span-8">
             <LiveVisionPanel
-              pipeline={dashboard.pipeline.data}
+              pipeline={pipeline}
               pipelineError={dashboard.pipeline.error}
-              config={dashboard.config.data}
+              config={config}
             />
           </div>
+          <div className="grid min-w-0 grid-cols-1 gap-4 sm:grid-cols-2 sm:gap-6 lg:col-span-5 lg:grid-cols-1 lg:content-start xl:col-span-4">
+            <MarkerGuidanceCard
+              pipeline={pipeline}
+              pipelineError={dashboard.pipeline.error}
+              settings={operatorSettings}
+            />
+            <PanelInspectionCard
+              ml={pipeline?.ml ?? null}
+              pipelineRunning={Boolean(pipeline?.running)}
+              cameraConnected={Boolean(pipeline?.stream.is_connected)}
+              pipelineError={dashboard.pipeline.error}
+            />
+          </div>
+        </div>
 
-          <div className="min-w-0 xl:col-span-4">
+        <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2 sm:gap-6 lg:grid-cols-3">
+          <div className="min-w-0 sm:col-span-2 lg:col-span-1">
             <PipelineControlsPanel
-              pipeline={dashboard.pipeline.data}
+              pipeline={pipelineData}
               pipelineError={dashboard.pipeline.error}
               config={dashboard.config.data}
               configError={dashboard.config.error}
@@ -125,61 +147,53 @@ function App() {
               onSelectCalibrationRunId={handleSelectCalibrationRunId}
               onStartPipeline={dashboard.startPipeline}
               onStopPipeline={dashboard.stopPipeline}
+              operatorSettings={operatorSettings}
+              onUpdateOperatorSettings={updateOperatorSettings}
             />
           </div>
+          <ImuSummaryCard
+            imuStatus={imuStatus}
+            imuStatusError={dashboard.imuStatus.error}
+            imuLatest={imuLatest}
+            imuHistory={imuHistory}
+          />
+          <GpsTelemetryPanel
+            gpsLatest={currentData(dashboard.gpsLatest)}
+            gpsLatestError={dashboard.gpsLatest.error}
+          />
         </div>
 
-        {/* Telemetry & Diagnostics Grid */}
-        <section
-          aria-label="Telemetry and Diagnostics"
-          className="grid grid-cols-1 gap-5 lg:grid-cols-2"
-        >
-          <ArucoDetectionPanel
-            pipeline={dashboard.pipeline.data}
-            pipelineError={dashboard.pipeline.error}
-          />
-
-          <ImuTelemetryPanel
-            imuStatus={dashboard.imuStatus.data}
-            imuStatusError={dashboard.imuStatus.error}
-            imuStatusUpdatedAt={dashboard.imuStatus.lastUpdatedAt}
-            imuLatest={dashboard.imuLatest.data}
-            imuLatestError={dashboard.imuLatest.error}
-            imuLatestUpdatedAt={dashboard.imuLatest.lastUpdatedAt}
-            imuHistory={dashboard.imuHistory.data}
-            imuHistoryError={dashboard.imuHistory.error}
-            imuHistoryUpdatedAt={dashboard.imuHistory.lastUpdatedAt}
-          />
-
-          <MlClassificationPanel
-            ml={dashboard.pipeline.data?.ml ?? null}
-            pipelineRunning={Boolean(dashboard.pipeline.data?.running)}
-            pipelineError={dashboard.pipeline.error}
-          />
-
-          <CalibrationDiagnosticsPanel
-            calibrations={dashboard.calibrations.data}
-            calibrationsError={dashboard.calibrations.error}
-            calibrationsLoading={dashboard.calibrations.isLoading}
-            activeCalibrationRunId={dashboard.pipeline.data?.pose.calibration_run_id ?? null}
-            selectedCalibrationRunId={selectedCalibrationRunId}
-            onSelectCalibrationRunId={handleSelectCalibrationRunId}
-            canSelectRun={canEditControls}
-          />
-        </section>
+        <DiagnosticsSection
+          pipeline={pipeline}
+          pipelineError={dashboard.pipeline.error}
+          health={health}
+          healthError={dashboard.health.error}
+          config={config}
+          configError={dashboard.config.error}
+          lastUpdatedAt={latestIsoTimestamp(updateTimestamps)}
+          // This panel gets cached data too: it labels it as possibly stale after a failed request.
+          imu={{
+            imuStatus: dashboard.imuStatus.data,
+            imuStatusError: dashboard.imuStatus.error,
+            imuStatusUpdatedAt: dashboard.imuStatus.lastUpdatedAt,
+            imuLatest: dashboard.imuLatest.data,
+            imuLatestError: dashboard.imuLatest.error,
+            imuLatestUpdatedAt: dashboard.imuLatest.lastUpdatedAt,
+            imuHistory: dashboard.imuHistory.data,
+            imuHistoryError: dashboard.imuHistory.error,
+            imuHistoryUpdatedAt: dashboard.imuHistory.lastUpdatedAt,
+          }}
+          calibration={{
+            calibrations: dashboard.calibrations.data,
+            calibrationsError: dashboard.calibrations.error,
+            calibrationsLoading: dashboard.calibrations.isLoading,
+            activeCalibrationRunId: pipeline?.pose.calibration_run_id ?? null,
+            selectedCalibrationRunId,
+            onSelectCalibrationRunId: handleSelectCalibrationRunId,
+            canSelectRun: canEditControls,
+          }}
+        />
       </main>
-
-      <BottomStatusStrip
-        health={dashboard.health.data}
-        healthError={dashboard.health.error}
-        healthLoading={dashboard.health.isLoading}
-        config={dashboard.config.data}
-        pipeline={dashboard.pipeline.data}
-        pipelineError={dashboard.pipeline.error}
-        imuStatus={dashboard.imuStatus.data}
-        imuError={dashboard.imuStatus.error}
-        lastUpdatedAt={lastUpdatedAt}
-      />
     </div>
   )
 }

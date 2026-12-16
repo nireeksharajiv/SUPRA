@@ -27,6 +27,8 @@ from backend.schemas import (
 
 logger = logging.getLogger("supra.backend.pipeline")
 
+PREVIEW_REFRESH_S = 1.0  # how often the preview is redrawn while no new frames arrive
+
 _SENSITIVE_KEYS = frozenset(
     {
         "password",
@@ -171,6 +173,8 @@ class VisionPipelineService:
         self._raw_jpeg: Optional[bytes] = None
         self._annotated_jpeg: Optional[bytes] = None
         self._latest_seq: int = 0
+        self._preview_rev: int = 0  # grows with every new preview image, also for an old frame
+        self._readings_mono: Optional[float] = None  # when the current readings were taken
         self._current_detections: List[MarkerDetectionItem] = []
         self._current_poses: List[MarkerPoseItem] = []
 
@@ -400,12 +404,23 @@ class VisionPipelineService:
                     ProvisionalCalibrationError,
                 )
                 from src.video.stream_reader import StreamReader
-                from tools.aruco_live import LiveStats, PoseCsvLogger, default_pose_csv_path
+                from tools.aruco_live import (
+                    LiveStats,
+                    PoseCsvLogger,
+                    accepted_marker_ids,
+                    default_pose_csv_path,
+                )
 
                 try:
+                    marker_ids = accepted_marker_ids(request.ids)
+                    if request.ids is not None and set(request.ids) - set(marker_ids):
+                        logger.warning(
+                            "Ignoring marker IDs %s: not SUPRA markers.",
+                            sorted(set(request.ids) - set(marker_ids)),
+                        )
                     detector = ArucoMarkerDetector(
                         dictionary=request.dictionary,
-                        allowed_ids=request.ids,
+                        allowed_ids=marker_ids,
                     )
                 except (ValueError, RuntimeError) as exc:
                     raise PipelineError(400, f"Invalid ArUco detector configuration: {exc}") from exc
@@ -472,6 +487,8 @@ class VisionPipelineService:
                     self._raw_jpeg = None
                     self._annotated_jpeg = None
                     self._latest_seq = 0
+                    self._preview_rev = 0
+                    self._readings_mono = None
                     self._current_detections = []
                     self._current_poses = []
 
@@ -492,7 +509,7 @@ class VisionPipelineService:
                 self._config_snapshot = PipelineConfigSnapshot(
                     stream_url=stream_cfg.sanitized_url,
                     dictionary=request.dictionary,
-                    allowed_ids=list(request.ids) if request.ids is not None else None,
+                    allowed_ids=marker_ids,
                     marker_size_m=request.marker_size_m,
                     preview_width=request.preview_width,
                     calibration_run_id=calib_run_id,
@@ -636,6 +653,7 @@ class VisionPipelineService:
             draw_overlay,
             draw_poses,
             estimate_frame_poses,
+            is_fresh,
             ml_binary_overlay,
             overlay_lines,
             process_packet,
@@ -651,8 +669,107 @@ class VisionPipelineService:
 
         last_seq = 0
         last_packet = None
+        last_image = None
+        last_frame_mono = None
+        refreshed_mono = None
+
+        def render_preview(drawn: Any, packet: Any) -> bytes:
+            """Resize, add the text overlay and encode one preview image."""
+            h, w = drawn.shape[:2]
+            if preview_width and w > preview_width:
+                drawn = cv2.resize(
+                    drawn,
+                    (preview_width, max(1, int(round(h * preview_width / w)))),
+                    interpolation=cv2.INTER_AREA,
+                )
+
+            now_mono = time.perf_counter()
+            age_s = max(0.0, time.time() - packet.arrival_time)
+            reader_state = getattr(reader, "state", "CONNECTED")
+            arrival_hist = reader.arrival_history() if hasattr(reader, "arrival_history") else []
+            with self._stats_lock:
+                rec_fps = stats.received_fps(arrival_hist)
+                lines = overlay_lines(
+                    stats,
+                    reader_state,
+                    rec_fps,
+                    age_s,
+                    now_mono,
+                    camera=pose_estimator.camera if pose_estimator is not None else None,
+                )
+
+            if ml_worker is not None:
+                ml_status = ml_worker.get_status()
+                ml_res = ml_status.get("latest_result")
+                ml_err = ml_status.get("last_error")
+                if ml_res is not None and ml_res["prediction"].get("model_type") == "solnet_binary":
+                    ml_text, ml_colour = ml_binary_overlay(
+                        ml_res,
+                        packet.seq,
+                        getattr(ml_worker, "inference_interval", self._ml_interval_s),
+                    )
+                    if ml_err:
+                        ml_text += f" | last error: {ml_err[:40]}"
+                    lines.append((ml_text, ml_colour))
+                elif ml_res is not None:
+                    pred = ml_res["prediction"]
+                    pred_status = pred.get("status")
+                    if pred_status == "untrained_demo":
+                        lines.append(
+                            (
+                                f"ML DEMO - UNTRAINED | frame {ml_res['frame_seq']} | "
+                                f"{pred['inference_time_ms']:.1f} ms",
+                                (0, 200, 255),
+                            )
+                        )
+                    elif pred_status == "classified":
+                        lines.append(
+                            (
+                                f"ML: {pred['predicted_class']} {pred['confidence']:.1f}% | "
+                                f"frame {ml_res['frame_seq']} | {pred['inference_time_ms']:.1f} ms",
+                                (0, 255, 0),
+                            )
+                        )
+                    else:
+                        lines.append(
+                            (
+                                f"ML: UNCERTAIN | frame {ml_res['frame_seq']} | "
+                                f"{pred['confidence']:.1f}%",
+                                (0, 200, 255),
+                            )
+                        )
+                elif ml_err:
+                    lines.append((f"ML ERROR: {ml_err[:80]}", (0, 0, 255)))
+                else:
+                    lines.append(("ML: waiting for first inference...", (0, 255, 255)))
+            elif self._ml_unavailable_reason:
+                lines.append((f"ML UNAVAILABLE: {self._ml_unavailable_reason[:80]}", (0, 0, 255)))
+
+            if drawn.shape[0] >= 24 and drawn.shape[1] >= 40:
+                draw_overlay(drawn, lines, cv2)
+
+            ok, encoded = cv2.imencode(".jpg", drawn, [cv2.IMWRITE_JPEG_QUALITY, 85])
+            return encoded.tobytes() if ok else packet.jpeg
 
         while not self._stop_event.is_set():
+            # No usable frame for a while: redraw the last picture without markers, and keep
+            # redrawing it, so the preview never shows an old pose as a current one.
+            now = time.perf_counter()
+            if (
+                last_image is not None
+                and not is_fresh(last_frame_mono, now)
+                and (refreshed_mono is None or now - refreshed_mono >= PREVIEW_REFRESH_S)
+            ):
+                refreshed_mono = now
+                try:
+                    preview = render_preview(last_image.copy(), last_packet)
+                    with self._frame_cond:
+                        self._annotated_jpeg = preview
+                        self._preview_rev += 1
+                        self._frame_cond.notify_all()
+                except Exception:
+                    logger.exception("Could not refresh the preview of an old frame.")
+
             t_wait_start = time.perf_counter()
             try:
                 packet = reader.get_latest(newer_than=last_seq, timeout=0.05)
@@ -670,7 +787,7 @@ class VisionPipelineService:
                 continue
 
             last_seq = packet.seq
-            last_packet = packet
+            received_mono = time.perf_counter()
 
             try:
                 image, result = process_packet(packet, detector)
@@ -717,85 +834,13 @@ class VisionPipelineService:
                     with self._frame_cond:
                         self._last_error = f"{type(exc).__name__}: {exc}"
 
+            last_packet, last_image = packet, image
+            last_frame_mono, refreshed_mono = received_mono, None
             drawn = draw_detections(image, result, copy=True)
             if poses and pose_estimator is not None:
                 draw_poses(drawn, poses, pose_estimator.camera, cv2)
 
-            h, w = drawn.shape[:2]
-            if preview_width and w > preview_width:
-                drawn = cv2.resize(
-                    drawn,
-                    (preview_width, max(1, int(round(h * preview_width / w)))),
-                    interpolation=cv2.INTER_AREA,
-                )
-
-            now_mono = time.perf_counter()
-            age_s = max(0.0, time.time() - last_packet.arrival_time) if last_packet else None
-            reader_state = getattr(reader, "state", "CONNECTED")
-            arrival_hist = reader.arrival_history() if hasattr(reader, "arrival_history") else []
-            with self._stats_lock:
-                rec_fps = stats.received_fps(arrival_hist)
-                lines = overlay_lines(
-                    stats,
-                    reader_state,
-                    rec_fps,
-                    age_s,
-                    now_mono,
-                    camera=pose_estimator.camera if pose_estimator is not None else None,
-                )
-
-            if ml_worker is not None:
-                ml_status = ml_worker.get_status()
-                ml_res = ml_status.get("latest_result")
-                ml_err = ml_status.get("last_error")
-                if ml_res is not None and ml_res["prediction"].get("model_type") == "solnet_binary":
-                    ml_text, ml_colour = ml_binary_overlay(
-                        ml_res,
-                        last_seq,
-                        getattr(ml_worker, "inference_interval", self._ml_interval_s),
-                    )
-                    if ml_err:
-                        ml_text += f" | last error: {ml_err[:40]}"
-                    lines.append((ml_text, ml_colour))
-                elif ml_res is not None:
-                    pred = ml_res["prediction"]
-                    pred_status = pred.get("status")
-                    if pred_status == "untrained_demo":
-                        lines.append(
-                            (
-                                f"ML DEMO - UNTRAINED | frame {ml_res['frame_seq']} | "
-                                f"{pred['inference_time_ms']:.1f} ms",
-                                (0, 200, 255),
-                            )
-                        )
-                    elif pred_status == "classified":
-                        lines.append(
-                            (
-                                f"ML: {pred['predicted_class']} {pred['confidence']:.1f}% | "
-                                f"frame {ml_res['frame_seq']} | {pred['inference_time_ms']:.1f} ms",
-                                (0, 255, 0),
-                            )
-                        )
-                    else:
-                        lines.append(
-                            (
-                                f"ML: UNCERTAIN | frame {ml_res['frame_seq']} | "
-                                f"{pred['confidence']:.1f}%",
-                                (0, 200, 255),
-                            )
-                        )
-                elif ml_err:
-                    lines.append((f"ML ERROR: {ml_err[:80]}", (0, 0, 255)))
-                else:
-                    lines.append(("ML: waiting for first inference...", (0, 255, 255)))
-            elif self._ml_unavailable_reason:
-                lines.append((f"ML UNAVAILABLE: {self._ml_unavailable_reason[:80]}", (0, 0, 255)))
-
-            if drawn.shape[0] >= 24 and drawn.shape[1] >= 40:
-                draw_overlay(drawn, lines, cv2)
-
-            ok, encoded = cv2.imencode(".jpg", drawn, [cv2.IMWRITE_JPEG_QUALITY, 85])
-            annotated_bytes = encoded.tobytes() if ok else packet.jpeg
+            annotated_bytes = render_preview(drawn, packet)
 
             det_items = [
                 MarkerDetectionItem(
@@ -843,6 +888,8 @@ class VisionPipelineService:
                 self._raw_jpeg = packet.jpeg
                 self._annotated_jpeg = annotated_bytes
                 self._latest_seq = packet.seq
+                self._preview_rev += 1
+                self._readings_mono = received_mono
                 self._current_detections = det_items
                 self._current_poses = pose_items
                 self._frame_cond.notify_all()
@@ -860,18 +907,20 @@ class VisionPipelineService:
 
     def wait_for_frame(
         self,
-        last_seq: int,
+        last_rev: int,
         *,
         annotated: bool = True,
         timeout: float = 0.25,
     ) -> Optional[Tuple[bytes, int]]:
-        """Wait up to timeout for a frame newer than last_seq; None if timed out or stopped."""
+        """Wait up to timeout for a preview newer than last_rev; None if timed out or stopped.
+
+        Returns the JPEG and its preview revision, which the caller passes back next time."""
         deadline = time.monotonic() + max(0.01, timeout)
         with self._frame_cond:
             while self._state == "running" and not self._stop_event.is_set():
                 jpeg = self._annotated_jpeg if annotated else self._raw_jpeg
-                if jpeg is not None and self._latest_seq > last_seq:
-                    return jpeg, self._latest_seq
+                if jpeg is not None and self._preview_rev > last_rev:
+                    return jpeg, self._preview_rev
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return None
@@ -890,8 +939,14 @@ class VisionPipelineService:
             last_error = self._last_error
             started_at = self._started_at_utc
             cfg_snapshot = self._config_snapshot
-            det_items = list(self._current_detections)
-            pose_items = list(self._current_poses)
+            # Old readings are withheld, which also clears distance and direction guidance.
+            readings_fresh = False
+            if self._readings_mono is not None:
+                from tools.aruco_live import is_fresh   # already loaded once a frame was processed
+
+                readings_fresh = is_fresh(self._readings_mono, time.perf_counter())
+            det_items = list(self._current_detections) if readings_fresh else []
+            pose_items = list(self._current_poses) if readings_fresh else []
             reader = self._reader
             pose_estimator = self._pose_estimator
             ml_worker = self._ml_worker
@@ -926,10 +981,13 @@ class VisionPipelineService:
             stream_snap = StreamMetricsSnapshot()
 
         if stats is not None:
+            from tools.aruco_live import is_fresh
+
             with self._stats_lock:
                 summary = stats.summary()
                 proc_fps = round(stats.processing_fps(), 2)
-                current_ids = list(stats.current_ids)
+                ids_fresh = is_fresh(stats.last_update_mono, time.perf_counter())
+                current_ids = list(stats.current_ids) if ids_fresh else []
                 frame_size_ok = bool(stats.current_frame_size_ok)
                 last_mismatch = str(stats.last_size_mismatch)
 

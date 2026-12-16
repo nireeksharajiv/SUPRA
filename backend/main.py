@@ -17,6 +17,9 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from backend import APP_NAME, __version__
 from backend.routers import health_router, pipeline_router, telemetry_router, video_router
 from backend.services import ImuService, VisionPipelineService
+from supra_core.telemetry import gps_websocket
+from supra_core.telemetry.service import TelemetryService
+from supra_core.telemetry.state import TelemetryState
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_STREAM_CONFIG_PATH = REPO_ROOT / "config" / "stream_config.json"
@@ -31,6 +34,9 @@ def create_app(
     stream_config_path: Optional[Path] = None,
     calibration_results_dir: Optional[Path] = None,
     reader_factory: Optional[Callable[..., Any]] = None,
+    gps_host: str = "0.0.0.0",
+    gps_port: int = 8766,
+    gps_stale_after_seconds: float = 30.0,
 ) -> FastAPI:
     """Create and configure the SUPRA-UAV FastAPI application."""
     resolved_root = Path(repo_root) if repo_root is not None else REPO_ROOT
@@ -52,20 +58,33 @@ def create_app(
         reader_factory=reader_factory,
     )
     imu_service = ImuService(repo_root=resolved_root)
+    gps_state = TelemetryState(gps_stale_after_seconds=gps_stale_after_seconds)
+    gps_telemetry_service = TelemetryService(
+        gps_receiver_module=gps_websocket,
+        gps_host=gps_host,
+        gps_port=gps_port,
+        gps_log_dir=resolved_root / "data" / "logs" / "gps",
+        state=gps_state,
+    )
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
         application.state.started_at_utc = datetime.now(timezone.utc).isoformat()
         application.state.imu_service.prepare()
-        application.state.lifespan_active = True
-        logger.info("%s backend v%s initialized", APP_NAME, __version__)
         try:
+            await application.state.gps_telemetry_service.start()
+            application.state.lifespan_active = True
+            logger.info("%s backend v%s initialized", APP_NAME, __version__)
             yield
         finally:
             try:
                 application.state.vision_pipeline.stop()
             except Exception:
                 logger.exception("Error stopping vision pipeline during lifespan shutdown")
+            try:
+                await application.state.gps_telemetry_service.close()
+            except Exception:
+                logger.exception("Error closing GPS telemetry service during lifespan shutdown")
             try:
                 await anyio.to_thread.run_sync(application.state.imu_service.close)
             except Exception:
@@ -91,6 +110,8 @@ def create_app(
     application.state.calibration_results_dir = resolved_calibrations
     application.state.vision_pipeline = pipeline_service
     application.state.imu_service = imu_service
+    application.state.gps_telemetry_service = gps_telemetry_service
+    application.state.gps_state = gps_state
     application.state.lifespan_active = False
 
     @application.exception_handler(Exception)

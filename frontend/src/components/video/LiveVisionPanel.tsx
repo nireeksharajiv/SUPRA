@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
 import {
   AlertTriangle,
-  Camera,
   CameraOff,
   Eye,
   EyeOff,
   ImageDown,
   RefreshCw,
+  X,
 } from 'lucide-react'
 import { formatApiError, isAbortError } from '../../api/client'
 import { getVideoMjpegUrl, getVideoSnapshotUrl } from '../../api/endpoints'
@@ -15,13 +15,13 @@ import type {
   PipelineStatusResponse,
   StreamConfigResponse,
 } from '../../types/api'
-import { DashboardPanel } from '../common/DashboardPanel'
-import { StatusBadge } from '../common/StatusBadge'
-import {
-  deriveCameraStatus,
-  formatBytes,
-  formatMetric,
-} from '../common/statusHelpers'
+import { Card } from '../common/DashboardPanel'
+import { StatusPill } from '../common/StatusBadge'
+
+const VIEW_OPTIONS = [
+  { value: true, label: 'Annotated', Icon: Eye },
+  { value: false, label: 'Raw', Icon: EyeOff },
+] as const
 
 export interface LiveVisionPanelProps {
   pipeline: PipelineStatusResponse | null
@@ -62,7 +62,15 @@ export function LiveVisionPanel({
       : null
   const streamHasError = mjpegUrl !== null && failedStreamUrl === mjpegUrl
 
-  const cameraIndicator = deriveCameraStatus(pipeline, config)
+  const isConnected = Boolean(pipeline?.stream.is_connected)
+
+  useEffect(() => {
+    if (snapshotNotice === null) {
+      return
+    }
+    const timer = globalThis.setTimeout(() => setSnapshotNotice(null), 4_000)
+    return () => globalThis.clearTimeout(timer)
+  }, [snapshotNotice])
 
   const handleCaptureSnapshot = async () => {
     if (!isRunning || snapshotBusy) {
@@ -119,7 +127,7 @@ export function LiveVisionPanel({
       URL.revokeObjectURL(objectUrl)
 
       setSnapshotNotice(
-        `Saved ${modeTag} snapshot${seqHeader ? ` (seq #${seqHeader})` : ''}`,
+        `Saved ${modeTag} snapshot${seqHeader ? ` (frame #${seqHeader})` : ''}`,
       )
     } catch (err) {
       if (isAbortError(err) || !mountedRef.current) {
@@ -136,88 +144,61 @@ export function LiveVisionPanel({
     }
   }
 
-  let offlineHeading = 'CAMERA OFFLINE'
-  let offlineReason =
-    'Vision pipeline is idle. Start the pipeline after confirming a reachable MJPEG camera URL.'
+  let offlineHeading = 'Camera is idle. Start a session to connect.'
+  let offlineReason: string | null = null
 
   if (pipelineError && !pipeline) {
-    offlineHeading = 'CAMERA STATUS UNAVAILABLE'
+    offlineHeading = 'Camera status unavailable'
     offlineReason = pipelineError
   } else if (isRunning && !hasFrame) {
-    offlineHeading = 'CAMERA OFFLINE · AWAITING STREAM FRAME'
+    offlineHeading = 'Waiting for the first frame…'
     offlineReason =
-      pipeline?.stream.last_error ??
-      `StreamReader state: ${pipeline?.stream.state ?? 'CONNECTING'}. No decoded JPEG frame has arrived yet.`
+      pipeline?.stream.last_error ?? `Stream state: ${pipeline?.stream.state ?? 'CONNECTING'}`
   } else if (config && config.status !== 'ok') {
-    offlineReason =
-      config.error ?? `Stream configuration status is ${config.status.toUpperCase()}.`
+    offlineHeading = 'Camera configuration needs attention'
+    offlineReason = config.error ?? `Stream configuration is ${config.status}.`
   } else if (config && !config.configured) {
-    offlineReason =
-      'Camera URL has not been confirmed (missing or PHONE_IP placeholder in config/stream_config.json).'
+    offlineHeading = 'Camera URL is not configured'
+    offlineReason = 'Set the camera address in config/stream_config.json.'
   } else if (config?.stream_url) {
-    offlineReason = `Configured source (${config.stream_url}) is idle. Press Start Pipeline to connect.`
+    offlineReason = `Configured source: ${config.stream_url}`
   }
 
-  const streamStats = pipeline?.stream
-  const detectionStats = pipeline?.detection
+  const selectView = (nextAnnotated: boolean) => {
+    setAnnotated(nextAnnotated)
+    setFailedStreamUrl(null)
+  }
+  const lastFrameSeq = pipeline?.detection.last_frame_seq
+  const streamError = pipeline?.stream.last_error
 
   return (
-    <DashboardPanel
-      title="Live Vision Feed"
-      subtitle={
-        pipeline?.config?.stream_url ??
-        config?.stream_url ??
-        'MJPEG stream output · Raw vs Annotated overlay'
-      }
-      icon={<Camera className="h-4 w-4" />}
-      headerExtra={
-        <div className="flex flex-wrap items-center gap-2">
-          <StatusBadge
-            label={cameraIndicator.label}
-            tone={cameraIndicator.tone}
-            showDot
-            title={cameraIndicator.detail}
-          />
-
+    <Card
+      title="Live camera"
+      description={annotated ? 'Annotated view' : 'Raw view'}
+      action={
+        <>
           <div
             role="group"
-            aria-label="Stream overlay mode"
-            className="inline-flex rounded-lg border border-slate-700/80 bg-[#050A14]/80 p-0.5"
+            aria-label="Camera view"
+            className="inline-flex rounded-[10px] bg-sand p-1"
           >
-            <button
-              type="button"
-              onClick={() => {
-                setAnnotated(true)
-                setFailedStreamUrl(null)
-              }}
-              aria-pressed={annotated}
-              className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium transition ${
-                annotated
-                  ? 'bg-[#00E5FF]/15 text-[#00E5FF] border border-[#00E5FF]/35'
-                  : 'text-[#8295AD] hover:text-[#EAF4FF]'
-              }`}
-            >
-              <Eye className="h-3 w-3" />
-              <span>Annotated</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setAnnotated(false)
-                setFailedStreamUrl(null)
-              }}
-              aria-pressed={!annotated}
-              className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium transition ${
-                !annotated
-                  ? 'bg-[#2563EB]/25 text-[#EAF4FF] border border-[#2563EB]/50'
-                  : 'text-[#8295AD] hover:text-[#EAF4FF]'
-              }`}
-            >
-              <EyeOff className="h-3 w-3" />
-              <span>Raw</span>
-            </button>
+            {VIEW_OPTIONS.map(({ value, label, Icon }) => (
+              <button
+                key={label}
+                type="button"
+                onClick={() => selectView(value)}
+                aria-pressed={annotated === value}
+                className={`inline-flex min-h-10 items-center gap-2 rounded-lg px-3 text-label font-medium transition-colors ${
+                  annotated === value
+                    ? 'bg-surface text-accent-strong shadow-card'
+                    : 'text-ink-2 hover:text-ink'
+                }`}
+              >
+                <Icon aria-hidden="true" className="h-4 w-4" />
+                {label}
+              </button>
+            ))}
           </div>
-
           <button
             type="button"
             onClick={() => {
@@ -226,42 +207,23 @@ export function LiveVisionPanel({
             disabled={!isRunning || snapshotBusy}
             title={
               isRunning
-                ? 'Download current JPEG snapshot from /api/video/snapshot'
-                : 'Start the vision pipeline before capturing a snapshot'
+                ? 'Download the current frame as a JPEG'
+                : 'Start a session before taking a snapshot'
             }
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[#00E5FF]/30 bg-[#0B1326] px-2.5 py-1 text-[11px] font-medium text-[#EAF4FF] transition hover:border-[#00E5FF]/60 hover:bg-[#101D32] disabled:cursor-not-allowed disabled:opacity-45"
+            className="btn btn-secondary"
           >
-            <ImageDown className="h-3.5 w-3.5 text-[#00E5FF]" />
-            <span>{snapshotBusy ? 'Capturing...' : 'Snapshot'}</span>
+            <ImageDown aria-hidden="true" className="h-4 w-4" />
+            {snapshotBusy ? 'Capturing…' : 'Snapshot'}
           </button>
-        </div>
+        </>
       }
     >
-      {/* Video Viewport */}
-      <div className="relative flex aspect-video w-full items-center justify-center overflow-hidden rounded-lg border border-[#00E5FF]/20 bg-[#050A14]">
-        {/* Subtle aerospace corner brackets */}
-        <span
-          aria-hidden="true"
-          className="pointer-events-none absolute top-2 left-2 z-10 h-3 w-3 border-t-2 border-l-2 border-[#00E5FF]/45"
-        />
-        <span
-          aria-hidden="true"
-          className="pointer-events-none absolute top-2 right-2 z-10 h-3 w-3 border-t-2 border-r-2 border-[#00E5FF]/45"
-        />
-        <span
-          aria-hidden="true"
-          className="pointer-events-none absolute bottom-2 left-2 z-10 h-3 w-3 border-b-2 border-l-2 border-[#00E5FF]/45"
-        />
-        <span
-          aria-hidden="true"
-          className="pointer-events-none absolute bottom-2 right-2 z-10 h-3 w-3 border-b-2 border-r-2 border-[#00E5FF]/45"
-        />
-
+      <div className="relative flex aspect-video max-h-[calc(100vh-120px)] w-full items-center justify-center overflow-hidden rounded-xl bg-ink">
         {mjpegUrl && !streamHasError ? (
           <>
             <img
               src={mjpegUrl}
-              alt={`SUPRA-UAV ${annotated ? 'annotated' : 'raw'} MJPEG live camera feed`}
+              alt={`Live ${annotated ? 'annotated' : 'raw'} camera view`}
               onLoad={() => {
                 if (failedStreamUrl !== null) {
                   setFailedStreamUrl(null)
@@ -272,29 +234,26 @@ export function LiveVisionPanel({
               }}
               className="h-full w-full object-contain"
             />
-            <div className="pointer-events-none absolute top-3 left-4 flex items-center gap-2 rounded border border-[#00E5FF]/30 bg-[#050A14]/75 px-2 py-0.5 font-mono text-[11px] text-[#00E5FF] backdrop-blur-sm">
-              <span>{annotated ? 'ANNOTATED FEED' : 'RAW FEED'}</span>
-              {detectionStats?.last_frame_seq ? (
-                <span className="text-[#EAF4FF]">· SEQ #{detectionStats.last_frame_seq}</span>
-              ) : null}
+            <div className="pointer-events-none absolute bottom-3 left-3">
+              {isConnected ? (
+                <span className="inline-flex items-center gap-2 rounded-full bg-surface px-3 py-1 text-caption font-medium text-ink">
+                  <span aria-hidden="true" className="live-dot h-2 w-2 rounded-full bg-sage-ink" />
+                  Live
+                </span>
+              ) : (
+                <StatusPill label="Not live — camera reconnecting" tone="warning" />
+              )}
             </div>
           </>
         ) : (
-          <div className="flex max-w-md flex-col items-center px-6 text-center">
-            <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-full border border-slate-700/80 bg-[#0B1326] text-[#8295AD]">
-              {streamHasError ? (
-                <AlertTriangle className="h-5 w-5 text-amber-400" />
-              ) : (
-                <CameraOff className="h-5 w-5 text-[#8295AD]" />
-              )}
-            </div>
-            <p className="font-mono text-sm font-semibold tracking-[0.16em] text-[#EAF4FF] uppercase">
-              {streamHasError ? 'MJPEG STREAM INTERRUPTED' : offlineHeading}
-            </p>
-            <p className="mt-2 text-xs leading-relaxed text-[#8295AD]">
-              {streamHasError
-                ? 'Live /api/video/mjpeg stream ended or failed to load in browser.'
-                : offlineReason}
+          <div className="flex max-w-md flex-col items-center gap-2 px-4 text-center text-canvas">
+            {streamHasError ? (
+              <AlertTriangle aria-hidden="true" className="h-6 w-6" />
+            ) : (
+              <CameraOff aria-hidden="true" className="h-6 w-6" />
+            )}
+            <p className="text-body font-semibold">
+              {streamHasError ? 'Live stream interrupted' : offlineHeading}
             </p>
             {streamHasError ? (
               <button
@@ -303,76 +262,45 @@ export function LiveVisionPanel({
                   setFailedStreamUrl(null)
                   setStreamRetryCount((count) => count + 1)
                 }}
-                className="mt-4 inline-flex items-center gap-1.5 rounded-lg border border-[#00E5FF]/35 bg-[#101D32] px-3 py-1.5 text-xs font-medium text-[#00E5FF] transition hover:bg-[#00E5FF]/15"
+                className="btn btn-secondary"
               >
-                <RefreshCw className="h-3.5 w-3.5" />
-                <span>Retry MJPEG Stream</span>
+                <RefreshCw aria-hidden="true" className="h-4 w-4" />
+                Retry
               </button>
+            ) : offlineReason ? (
+              <p className="text-caption [overflow-wrap:anywhere] text-line">{offlineReason}</p>
             ) : null}
           </div>
         )}
       </div>
 
-      {/* Snapshot feedback alerts */}
+      {isRunning && hasFrame ? (
+        <p className="text-caption [overflow-wrap:anywhere] text-ink-2 tabular-nums">
+          {isConnected
+            ? `${pipeline?.stream.received_fps.toFixed(0)} fps received`
+            : `Camera connection lost${streamError ? `: ${streamError}` : ''}`}
+          {lastFrameSeq != null ? ` · ${isConnected ? 'frame' : 'last frame'} #${lastFrameSeq}` : ''}
+        </p>
+      ) : null}
+
       {snapshotError ? (
-        <div
-          role="alert"
-          className="mt-3 flex items-center gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300"
-        >
-          <AlertTriangle className="h-4 w-4 shrink-0" />
+        <div role="alert" className="note note-error flex items-center justify-between gap-2">
           <span>Snapshot failed: {snapshotError}</span>
+          <button
+            type="button"
+            onClick={() => setSnapshotError(null)}
+            aria-label="Dismiss snapshot error"
+            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[10px]"
+          >
+            <X aria-hidden="true" className="h-4 w-4" />
+          </button>
         </div>
       ) : null}
       {snapshotNotice ? (
-        <div className="mt-3 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-300">
+        <p role="status" className="note note-ok">
           {snapshotNotice}
-        </div>
+        </p>
       ) : null}
-
-      {/* Stream & Frame Telemetry Metrics */}
-      <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
-        <div className="rounded-lg border border-slate-700/60 bg-[#050A14]/65 px-3 py-2">
-          <div className="text-[10px] tracking-wider text-[#8295AD] uppercase">Stream State</div>
-          <div className="mt-0.5 truncate font-mono text-xs font-semibold text-[#EAF4FF]">
-            {streamStats?.state ?? 'IDLE'}
-          </div>
-        </div>
-
-        <div className="rounded-lg border border-slate-700/60 bg-[#050A14]/65 px-3 py-2">
-          <div className="text-[10px] tracking-wider text-[#8295AD] uppercase">Received FPS</div>
-          <div className="mt-0.5 font-mono text-xs font-semibold text-[#00E5FF] tabular-nums">
-            {isRunning ? formatMetric(streamStats?.received_fps, 1) : '--'}
-          </div>
-        </div>
-
-        <div className="rounded-lg border border-slate-700/60 bg-[#050A14]/65 px-3 py-2">
-          <div className="text-[10px] tracking-wider text-[#8295AD] uppercase">Process FPS</div>
-          <div className="mt-0.5 font-mono text-xs font-semibold text-[#EAF4FF] tabular-nums">
-            {isRunning ? formatMetric(detectionStats?.processing_fps, 1) : '--'}
-          </div>
-        </div>
-
-        <div className="rounded-lg border border-slate-700/60 bg-[#050A14]/65 px-3 py-2">
-          <div className="text-[10px] tracking-wider text-[#8295AD] uppercase">Frame Seq</div>
-          <div className="mt-0.5 font-mono text-xs font-semibold text-[#EAF4FF] tabular-nums">
-            {detectionStats?.last_frame_seq ?? '--'}
-          </div>
-        </div>
-
-        <div className="rounded-lg border border-slate-700/60 bg-[#050A14]/65 px-3 py-2">
-          <div className="text-[10px] tracking-wider text-[#8295AD] uppercase">Frames / Data</div>
-          <div className="mt-0.5 truncate font-mono text-xs font-semibold text-[#EAF4FF] tabular-nums">
-            {streamStats ? `${streamStats.frames_received} (${formatBytes(streamStats.bytes_received)})` : '0 (0 B)'}
-          </div>
-        </div>
-
-        <div className="rounded-lg border border-slate-700/60 bg-[#050A14]/65 px-3 py-2">
-          <div className="text-[10px] tracking-wider text-[#8295AD] uppercase">Bad / Decode Err</div>
-          <div className="mt-0.5 font-mono text-xs font-semibold text-[#EAF4FF] tabular-nums">
-            {streamStats ? `${streamStats.bad_frames} / ${detectionStats?.decode_failures ?? 0}` : '0 / 0'}
-          </div>
-        </div>
-      </div>
-    </DashboardPanel>
+    </Card>
   )
 }

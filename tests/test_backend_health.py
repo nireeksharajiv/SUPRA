@@ -119,7 +119,11 @@ class TestBackendConfigEndpoint(unittest.TestCase):
         self.assertEqual(body["status"], "ok")
         self.assertTrue(body["configured"])
         self.assertEqual(body["config_path"], "config/stream_config.json")
-        self.assertEqual(body["stream_url"], "http://10.200.4.79:8080/video")
+        # Compare with the repo config itself (its phone IP changes between networks;
+        # utf-8-sig because PowerShell may save it with a BOM).
+        config_file = Path(__file__).resolve().parents[1] / "config" / "stream_config.json"
+        expected_url = json.loads(config_file.read_text(encoding="utf-8-sig"))["stream_url"]
+        self.assertEqual(body["stream_url"], expected_url)
         self.assertFalse(body["auth_configured"])
 
     def test_handles_missing_and_empty_config(self) -> None:

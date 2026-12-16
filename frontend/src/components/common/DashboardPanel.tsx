@@ -1,56 +1,37 @@
 import { useId, type ReactNode } from 'react'
 
-export interface DashboardPanelProps {
+export interface CardProps {
   title: string
-  subtitle?: string
+  description?: string
   icon?: ReactNode
-  headerExtra?: ReactNode
+  action?: ReactNode
   children: ReactNode
   className?: string
-  bodyClassName?: string
 }
 
-export function DashboardPanel({
-  title,
-  subtitle,
-  icon,
-  headerExtra,
-  children,
-  className = '',
-  bodyClassName = '',
-}: DashboardPanelProps) {
+export function Card({ title, description, icon, action, children, className = '' }: CardProps) {
   const headingId = useId()
 
   return (
     <section
       aria-labelledby={headingId}
-      className={`supra-panel flex min-w-0 flex-col rounded-xl ${className}`}
+      className={`flex min-w-0 flex-col rounded-2xl border border-line bg-surface p-4 shadow-card sm:p-6 ${className}`}
     >
-      <header className="flex flex-wrap items-center justify-between gap-2 border-b border-[#00E5FF]/12 bg-[#0B1326]/70 px-4 py-3 rounded-t-xl">
-        <div className="flex min-w-0 items-center gap-2.5">
-          {icon ? (
-            <span
-              aria-hidden="true"
-              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[#00E5FF]/25 bg-[#00E5FF]/10 text-[#00E5FF]"
-            >
-              {icon}
-            </span>
-          ) : null}
-          <div className="min-w-0">
-            <h2
-              id={headingId}
-              className="truncate text-sm font-semibold tracking-wide text-[#EAF4FF] uppercase"
-            >
-              {title}
-            </h2>
-            {subtitle ? (
-              <p className="truncate text-[11px] text-[#8295AD]">{subtitle}</p>
+      <header className="mb-4 flex flex-wrap items-center justify-between gap-x-4 gap-y-3">
+        <div className="min-w-0">
+          <h2 id={headingId} className="flex items-center gap-2 text-card font-semibold text-ink">
+            {icon ? (
+              <span aria-hidden="true" className="shrink-0 text-ink-2">
+                {icon}
+              </span>
             ) : null}
-          </div>
+            {title}
+          </h2>
+          {description ? <p className="text-caption text-ink-2">{description}</p> : null}
         </div>
-        {headerExtra ? <div className="flex shrink-0 flex-wrap items-center gap-2">{headerExtra}</div> : null}
+        {action ? <div className="flex flex-wrap items-center gap-2">{action}</div> : null}
       </header>
-      <div className={`flex min-w-0 flex-1 flex-col p-4 ${bodyClassName}`}>{children}</div>
+      <div className="flex min-w-0 flex-1 flex-col gap-4">{children}</div>
     </section>
   )
 }

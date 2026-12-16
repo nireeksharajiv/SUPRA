@@ -545,6 +545,7 @@ class RuntimeTests(unittest.TestCase):
                 enable_imu=True, enable_camera=True, enable_ml=False,
                 camera_url=camera.url, marker_ids=[2],
                 allow_provisional=True, imu_host="127.0.0.1", imu_port=port,
+                imu_log_dir=Path(directory) / "imu_logs",   # never write into data/logs
             )
 
             async def flow():

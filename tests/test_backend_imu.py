@@ -308,10 +308,17 @@ class TestBackendImuTelemetry(unittest.TestCase):
             self.assertEqual(root_logger.handlers, [])
             self.assertEqual(root_logger.level, logging.WARNING)
         finally:
+            # Restore BOTH sys.modules and the tools package attribute; otherwise a later
+            # "from tools import imu_receiver" and "from tools.imu_receiver import ..."
+            # resolve to two different module objects (patches then miss).
+            import tools as tools_pkg
             if saved_mod is not None:
                 sys.modules["tools.imu_receiver"] = saved_mod
+                tools_pkg.imu_receiver = saved_mod
             else:
                 sys.modules.pop("tools.imu_receiver", None)
+                if hasattr(tools_pkg, "imu_receiver"):
+                    delattr(tools_pkg, "imu_receiver")
             root_logger.handlers[:] = saved_handlers
             root_logger.setLevel(saved_level)
 

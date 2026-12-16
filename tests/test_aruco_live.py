@@ -507,6 +507,86 @@ class PoseStatsTests(unittest.TestCase):
         self.assertNotIn("POSE", text)
 
 
+class MarkerFreshnessTests(unittest.TestCase):
+    """Readings older than 2 s are never shown; only SUPRA markers 0-4 are accepted."""
+
+    def text(self, stats, now, camera):
+        return " | ".join(t for t, _ in AL.overlay_lines(stats, StreamState.CONNECTED, 30.0, 0.0,
+                                                         now, camera=camera))
+
+    def test_marker_lost_while_frames_continue(self):
+        clk, cam = FakeClock(100.0), estimator("PASS").camera
+        s = AL.LiveStats(clock=clk)
+        s.update(1, fake_result([4]))
+        s.record_poses([fake_pose(4, 0.5)], 0.3)
+        clk.t = 102.0                                   # exactly 2 s: still shown, with its age
+        s.update(2, fake_result([]))
+        s.record_poses([], 0.1)
+        text = self.text(s, clk.t, cam)
+        self.assertIn("last seen 2.0 s ago", text)
+        self.assertIn("d 0.500 m", text)
+        clk.t = 102.1
+        s.update(3, fake_result([]))
+        s.record_poses([], 0.1)
+        text = self.text(s, clk.t, cam)
+        self.assertIn("No markers in this frame", text)
+        self.assertNotIn("id 4", text)
+        self.assertNotIn("d 0.500 m", text)
+        s.update(4, fake_result([4]))                   # marker back: the new reading is shown
+        s.record_poses([fake_pose(4, 0.7)], 0.3)
+        text = self.text(s, clk.t, cam)
+        self.assertIn("Markers now: 4", text)
+        self.assertIn("d 0.700 m", text)
+
+    def test_frozen_stream_and_old_pose(self):
+        clk, cam = FakeClock(100.0), estimator("PASS").camera
+        s = AL.LiveStats(clock=clk)
+        s.update(1, fake_result([4]))
+        s.record_poses([fake_pose(4, 0.5)], 0.3)
+        self.assertIn("Markers now: 4", self.text(s, 101.9, cam))
+        text = self.text(s, 102.1, cam)                 # no frame has arrived since
+        self.assertIn("No current marker reading", text)
+        for gone in ("Markers now", "id 4", "d 0.500 m"):
+            self.assertNotIn(gone, text)
+        clk.t = 103.0                                   # detected again, but no new pose
+        s.update(2, fake_result([4]))
+        text = self.text(s, clk.t, cam)
+        self.assertIn("Markers now: 4", text)
+        self.assertNotIn("d 0.500 m", text)
+
+    def test_preview_window_drops_drawn_markers(self):
+        packet = FramePacket(jpeg=FRAME_WITH, seq=1, arrival_time=time.time(),
+                             arrival_mono=time.perf_counter(), size_bytes=len(FRAME_WITH))
+
+        class OneFrameReader:
+            state = StreamState.CONNECTED
+
+            def get_latest(self, newer_than=0, timeout=None):
+                if newer_than < 1:
+                    return packet
+                time.sleep(0.02)
+                return None
+
+            def arrival_history(self):
+                return []
+
+        shown = []
+        with mock.patch.object(AL, "MARKER_STALE_AFTER_S", 0.2), \
+                mock.patch.object(AL, "draw_overlay", lambda c, lines, cv2: shown.append(c) or c):
+            AL.run_live(OneFrameReader(), ArucoMarkerDetector(), AL.LiveStats(),
+                        FakeCV2(frames=10 ** 6), preview_width=0, seconds=0.8)
+        clean = AL.decode_jpeg(FRAME_WITH)
+        self.assertFalse(np.array_equal(shown[0], clean))        # outlines drawn at first
+        np.testing.assert_array_equal(shown[-1], clean)          # and removed once stale
+
+    def test_accepted_marker_ids(self):
+        self.assertEqual(AL.accepted_marker_ids(), [0, 1, 2, 3, 4])
+        self.assertEqual(AL.accepted_marker_ids([4, 17, 1]), [1, 4])
+        self.assertEqual(AL.accepted_marker_ids([]), [])
+        with self.assertRaises(ValueError):
+            AL.accepted_marker_ids([17])
+
+
 class PoseOverlayTests(unittest.TestCase):
 
     def test_banner_and_lines(self):

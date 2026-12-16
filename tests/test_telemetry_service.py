@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from websockets.asyncio.client import connect
 
 from supra_core.telemetry.service import TelemetryService
+from supra_core.telemetry import gps_websocket
 from supra_core.integration.runtime import SupraRuntime
 from tools import imu_receiver as imu_module
 
@@ -79,6 +80,41 @@ def imu_packet(sequence=1):
 
 
 class TelemetryServiceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_android_gps_json_websocket_updates_runtime_location_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = SupraRuntime(
+                enable_imu=False, enable_camera=False, enable_gps=True,
+                gps_receiver_module=gps_websocket,
+                gps_host="127.0.0.1", gps_port=0,
+                gps_log_dir=Path(tmp) / "gps",
+            )
+            await runtime.start()
+            try:
+                port = runtime.telemetry_service.bound_ports["gps"]
+                async with connect(f"ws://127.0.0.1:{port}") as websocket:
+                    await websocket.send(json.dumps(gps_packet(3)))
+                    for _ in range(100):
+                        snapshot = runtime.get_gps_snapshot()
+                        if snapshot["latest"] is not None:
+                            break
+                        await asyncio.sleep(0.01)
+                    self.assertEqual(snapshot["latest"]["latitude"], 12.9716)
+                    self.assertEqual(snapshot["latest"]["longitude"], 77.5946)
+                    self.assertEqual(snapshot["latest"]["accuracy_m"], 5.0)
+                    self.assertEqual(snapshot["connection_status"], "connected")
+                    self.assertTrue(snapshot["is_fresh"])
+                    await websocket.send(json.dumps({"fix_status": "no_fix"}))
+                    for _ in range(100):
+                        snapshot = runtime.get_gps_snapshot()
+                        if snapshot["latest"] and snapshot["latest"]["fix_status"] == "no_fix":
+                            break
+                        await asyncio.sleep(0.01)
+                    self.assertEqual(snapshot["status"], "invalid_fix")
+                    self.assertIsNone(snapshot["latest"]["latitude"])
+                    self.assertFalse(snapshot["is_fresh"])
+            finally:
+                await runtime.stop()
+
     async def test_runtime_exposes_injected_gps_and_unconfigured_is_unavailable(self):
         unavailable = SupraRuntime(enable_imu=False, enable_camera=False, enable_gps=True)
         await unavailable.start()

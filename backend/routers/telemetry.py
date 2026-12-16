@@ -74,3 +74,39 @@ def get_imu_history(
 ) -> ImuHistoryResponse:
     service = _get_imu_service(request)
     return service.get_history(limit=limit)
+
+
+@router.get(
+    "/api/gps/status",
+    summary="Inspect GPS receiver connection, fix validity, and freshness",
+)
+def get_gps_status(request: Request) -> dict:
+    """Return the GPS receiver status and its latest diagnostic reading."""
+    return request.app.state.gps_state.get_gps_status()
+
+
+@router.get(
+    "/api/gps/latest",
+    summary="Retrieve the latest GPS fix and freshness metadata",
+)
+def get_gps_latest(request: Request) -> dict:
+    """Return a stable latest-fix shape, with null position before a valid fix."""
+    status = request.app.state.gps_state.get_gps_status()
+    latest = status["latest"] or {}
+    return {
+        "available": bool(latest.get("fix_valid")),
+        "latitude": latest.get("latitude"),
+        "longitude": latest.get("longitude"),
+        "altitude_m": latest.get("altitude_m"),
+        "accuracy_m": latest.get("accuracy_m"),
+        "fix_status": latest.get("fix_status"),
+        "connection_status": status["connection_status"],
+        "receiver_status": status["receiver_status"],
+        "status": status["status"],
+        "last_update_timestamp_utc": status["last_update_timestamp_utc"],
+        "data_age_seconds": status["data_age_seconds"],
+        "packet_fresh": status["packet_fresh"],
+        "is_fresh": status["is_fresh"],
+        "is_stale": status["is_stale"],
+        "error": status["error"],
+    }

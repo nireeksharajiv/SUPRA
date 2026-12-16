@@ -1,53 +1,51 @@
 import type { ReactNode } from 'react'
 
-export type StatusTone = 'neutral' | 'cyan' | 'success' | 'warning' | 'error'
+export type StatusTone = 'ok' | 'warning' | 'error' | 'neutral' | 'accent'
 
 const TONE_CLASSES: Record<StatusTone, string> = {
-  neutral: 'border-slate-600/50 bg-slate-800/60 text-[#8295AD]',
-  cyan: 'border-[#00E5FF]/35 bg-[#00E5FF]/10 text-[#00E5FF]',
-  success: 'border-emerald-500/40 bg-emerald-500/12 text-emerald-300',
-  warning: 'border-amber-500/40 bg-amber-500/12 text-amber-300',
-  error: 'border-rose-500/40 bg-rose-500/12 text-rose-300',
+  ok: 'bg-sage-tint text-sage-ink',
+  warning: 'bg-amber-tint text-amber-ink',
+  error: 'bg-danger-tint text-danger-ink',
+  neutral: 'bg-neutral-tint text-ink-2',
+  accent: 'bg-accent-tint text-accent-strong',
 }
 
 const DOT_CLASSES: Record<StatusTone, string> = {
-  neutral: 'bg-[#8295AD]',
-  cyan: 'bg-[#00E5FF]',
-  success: 'bg-emerald-400',
-  warning: 'bg-amber-400',
-  error: 'bg-rose-400',
+  ok: 'bg-sage-ink',
+  warning: 'bg-amber-ink',
+  error: 'bg-danger',
+  neutral: 'bg-ink-2',
+  accent: 'bg-accent-strong',
 }
 
-export interface StatusBadgeProps {
+export interface StatusPillProps {
   label: string
   tone?: StatusTone
-  showDot?: boolean
   icon?: ReactNode
   title?: string
-  className?: string
+  /** Below 640 px show only the dot and icon; the label stays available to screen readers. */
+  collapseLabel?: boolean
 }
 
-export function StatusBadge({
+export function StatusPill({
   label,
   tone = 'neutral',
-  showDot = false,
   icon,
   title,
-  className = '',
-}: StatusBadgeProps) {
+  collapseLabel = false,
+}: StatusPillProps) {
   return (
     <span
-      title={title}
-      className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11px] font-medium tracking-wider uppercase whitespace-nowrap ${TONE_CLASSES[tone]} ${className}`}
+      title={title ?? (collapseLabel ? label : undefined)}
+      className={`inline-flex min-h-7 items-center gap-2 rounded-full px-3 py-1 text-caption font-medium whitespace-nowrap ${TONE_CLASSES[tone]}`}
     >
-      {showDot ? (
-        <span
-          aria-hidden="true"
-          className={`h-1.5 w-1.5 shrink-0 rounded-full ${DOT_CLASSES[tone]}`}
-        />
+      <span aria-hidden="true" className={`h-2 w-2 shrink-0 rounded-full ${DOT_CLASSES[tone]}`} />
+      {icon ? (
+        <span aria-hidden="true" className="shrink-0">
+          {icon}
+        </span>
       ) : null}
-      {icon ? <span className="shrink-0">{icon}</span> : null}
-      <span>{label}</span>
+      <span className={collapseLabel ? 'sr-only sm:not-sr-only' : undefined}>{label}</span>
     </span>
   )
 }

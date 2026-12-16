@@ -47,6 +47,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help=f"external GPS receiver module path (or set {GPS_RECEIVER_ENV})")
     parser.add_argument("--gps-serial", action="store_true",
                         help="use the built-in NMEA serial receiver")
+    parser.add_argument("--gps-websocket", action="store_true",
+                        help="accept normalized Android GPS JSON over WebSocket")
     parser.add_argument("--gps-config", type=Path, default=ROOT / "config" / "gps_config.json",
                         help="serial GPS configuration file used with --gps-serial")
     parser.add_argument("--no-imu", action="store_true", help="disable the Android IMU WebSocket receiver")
@@ -64,12 +66,16 @@ def build_parser() -> argparse.ArgumentParser:
 async def run(args: argparse.Namespace) -> None:
     from supra_core.integration.runtime import SupraRuntime
 
+    if args.gps_serial and args.gps_websocket:
+        raise ValueError("choose either --gps-serial or --gps-websocket")
     gps_module: Any | None = None
     if args.gps_receiver is not None:
         gps_module = load_module_from_path("supra_gps_receiver", args.gps_receiver)
     elif args.gps_serial:
         os.environ["SUPRA_GPS_CONFIG"] = str(args.gps_config.expanduser().resolve())
         from supra_core.telemetry import gps_receiver as gps_module
+    elif args.gps_websocket:
+        from supra_core.telemetry import gps_websocket as gps_module
     runtime = SupraRuntime(
         enable_imu=not args.no_imu,
         enable_camera=False,

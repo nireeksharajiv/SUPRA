@@ -2,13 +2,14 @@
 
 ## Lifecycle owner
 
-`supra_core.integration.runtime.SupraRuntime` is the lifecycle owner when
-telemetry runs with camera, ArUco, pose, or ML. In one FastAPI process, create
-one runtime in the application lifespan, `await runtime.start()`, store it on
-`app.state.supra_runtime`, and `await runtime.stop()` in the lifespan `finally`
-block. Routes read snapshots synchronously. Do not also start `tools/run_supra.py`
-or `tools/telemetry_service.py` in that process: they would create a second
-runtime and compete for ports (IMU 8765, GPS 8766).
+`backend.main.create_app()` owns the FastAPI backend lifecycle. Its lifespan
+starts the existing `TelemetryService` with only the `gps_websocket` receiver
+and a shared `TelemetryState`; it does not start a second GPS receiver. The
+existing FastAPI IMU route remains `/ws/telemetry`. The GPS receiver binds
+`0.0.0.0:8766`; HTTP routes remain on the Uvicorn/FastAPI port. Do not also run
+`tools/run_supra.py --gps-websocket` or `tools/telemetry_service.py
+--gps-websocket` while the backend is running, since both would bind GPS port
+8766. Run one owner for that port.
 
 ```python
 from contextlib import asynccontextmanager
@@ -36,10 +37,18 @@ def gps(request: Request):
     return request.app.state.supra_runtime.get_gps_snapshot()
 ```
 
-This is a usage example only; SUPRA does not contain a FastAPI application or
-HTTP routes. The backend owns route design, authentication, serialization
-policy, and process deployment. The runtime and its telemetry state use locks
-and return defensive copies suitable for JSON serialization.
+The backend application now exposes `/api/gps/status` and `/api/gps/latest`.
+The examples above illustrate the separate `SupraRuntime` interface used when
+the camera inspection runtime itself is embedded in an application. Runtime
+and telemetry snapshots use locks and return defensive copies suitable for
+JSON serialization.
+
+The GPS endpoints return the latest state with `connection_status`, `fix_status`,
+position and accuracy fields, receipt time, age, `packet_fresh`, `is_fresh`, and
+`is_stale`. `/api/gps/latest` places the position fields at the top level;
+before a fix they are null. Previously received positions can remain visible
+after disconnect or staleness, so clients must check `is_fresh` before treating
+them as current. The default stale threshold is 30 seconds.
 
 ## Runtime methods
 
@@ -211,8 +220,10 @@ monotonic receiver-side ages and configurable when constructing `SupraRuntime`.
 The serial receiver in `supra_core.telemetry.gps_receiver` is optional and uses
 the same `GPSReceiver(log_dir)` construction and `open_log()`/`close()` lifecycle.
 It uses an async `start(on_packet, on_connection)` extension for local serial
-input. Existing injected WebSocket adapters with `async handle(websocket,
-on_packet, on_connection)` remain supported. The serial receiver parses NMEA
+input. The built-in `supra_core.telemetry.gps_websocket` adapter accepts one
+JSON GPS object per WebSocket message on port 8766. Existing injected WebSocket
+adapters with `async handle(websocket, on_packet, on_connection)` remain
+supported. The serial receiver parses NMEA
 0183 GGA and RMC sentences, supports GP/GN talkers, and publishes only a paired
 same-UTC-second fix received within a configurable 2-second monotonic window.
 RMC/GGA positions differing by more than 0.00002 decimal degrees are discarded.
@@ -270,8 +281,10 @@ against the 3.5 API baseline) is an optional runtime dependency
 (`python -m pip install "pyserial>=3.5,<4"`); it is not installed by
 SUPRA. The NMEA parser has no serial dependency.
 
-Run with `python tools/run_supra.py --enable-gps --gps-config config/gps_config.json`
-or `python tools/telemetry_service.py --gps-serial --gps-config config/gps_config.json`.
+Run the Android JSON receiver with `python tools/run_supra.py --no-camera --gps-websocket`
+or `python tools/telemetry_service.py --no-imu --gps-websocket`. Run serial mode with
+`python tools/run_supra.py --enable-gps --gps-config config/gps_config.json` or
+`python tools/telemetry_service.py --gps-serial --gps-config config/gps_config.json`.
 Use Device Manager → Ports (COM & LPT) on Windows, or `ls /dev/ttyUSB* /dev/ttyACM*`
 on Linux to identify the OS-assigned port. Configure logging and the receiver
 port separately from `stream_config.json`. On serial disconnect the receiver

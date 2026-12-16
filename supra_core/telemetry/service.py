@@ -48,6 +48,7 @@ class TelemetryService:
         self._gps_server = None
         self._imu_csv_file = None
         self._gps_receiver = None
+        self._gps_display_task: asyncio.Task | None = None
         self._close_lock = asyncio.Lock()
         self._started = False
 
@@ -105,6 +106,9 @@ class TelemetryService:
                         self.gps_host, self.gps_port, ping_interval=20, ping_timeout=20,
                     )
                 self.state.set_receiver_status("gps", "listening")
+                self._gps_display_task = asyncio.create_task(
+                    self._display_gps_freshness(), name="supra-gps-display"
+                )
             self._started = True
         except BaseException as exc:
             try:
@@ -123,11 +127,23 @@ class TelemetryService:
             await websocket.close(code=1013, reason="GPS receiver already has a client")
             return
         self.state.set_connection("gps", True)
+        logger.info("GPS WebSocket client connected: %s", websocket.remote_address)
 
         def publish_fix(fix: Any) -> None:
             packet = asdict(fix) if is_dataclass(fix) else fix
-            if not self.state.update_gps(packet):
-                logger.warning("GPS receiver produced an invalid or no-fix update")
+            if self.state.update_gps(packet):
+                latest = self.state.get_latest_gps()
+                accuracy = latest.get("accuracy_m")
+                accuracy_text = f"{accuracy:.1f} m" if accuracy is not None else "unavailable"
+                logger.info(
+                    "GPS location: latitude=%.7f longitude=%.7f accuracy=%s",
+                    latest["latitude"], latest["longitude"], accuracy_text,
+                )
+            else:
+                if isinstance(packet, dict) and packet.get("fix_status") == "no_fix":
+                    logger.info("GPS: Waiting for GPS location")
+                else:
+                    logger.warning("GPS receiver produced an invalid update")
 
         try:
             await self._gps_receiver.handle(
@@ -137,10 +153,33 @@ class TelemetryService:
             )
         finally:
             self.state.set_connection("gps", False)
+            logger.info("GPS WebSocket client disconnected")
+
+    async def _display_gps_freshness(self) -> None:
+        was_waiting: bool | None = None
+        interval = min(1.0, self.state.gps_stale_after_seconds)
+        while True:
+            snapshot = self.state.get_gps_status()
+            waiting = not snapshot["is_fresh"]
+            if waiting and was_waiting is not True:
+                logger.info(
+                    "GPS: Waiting for GPS location (status=%s, connection=%s)",
+                    snapshot["status"], snapshot["connection_status"],
+                )
+            was_waiting = waiting
+            await asyncio.sleep(interval)
 
     async def close(self) -> None:
         async with self._close_lock:
             errors: dict[str, list[str]] = {"gps": [], "imu": []}
+            display_task = self._gps_display_task
+            if display_task is not None:
+                display_task.cancel()
+                try:
+                    await display_task
+                except asyncio.CancelledError:
+                    pass
+                self._gps_display_task = None
             servers = (("gps", self._gps_server), ("imu", self._imu_server))
             for name, server in servers:
                 if server is not None:

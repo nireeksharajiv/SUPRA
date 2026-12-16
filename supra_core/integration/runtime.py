@@ -300,7 +300,7 @@ class SupraRuntime:
     def _start_camera(self) -> None:
         reader_start_attempted = False
         try:
-            config = json.loads(self.stream_config.read_text(encoding="utf-8"))
+            config = json.loads(self.stream_config.read_text(encoding="utf-8-sig"))  # tolerate a UTF-8 BOM
             url = self.camera_url or config.get("stream_url")
             if not isinstance(url, str) or not url:
                 raise ValueError("camera stream_url is missing from configuration")

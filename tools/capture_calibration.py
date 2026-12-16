@@ -275,7 +275,8 @@ def load_config(path):
     """Read config/stream_config.json. Returns {} if missing or empty."""
     if not path or not os.path.exists(path) or os.path.getsize(path) == 0:
         return {}
-    with open(path, "r", encoding="utf-8") as f:
+    # utf-8-sig: also accepts a UTF-8 byte-order mark (PowerShell 5 Set-Content/Out-File add one)
+    with open(path, "r", encoding="utf-8-sig") as f:
         return json.load(f)
 
 

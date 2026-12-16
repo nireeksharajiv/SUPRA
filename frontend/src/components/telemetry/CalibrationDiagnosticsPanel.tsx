@@ -1,7 +1,7 @@
-import { AlertTriangle, CheckCircle2, Ruler } from 'lucide-react'
+import { Check, Minus } from 'lucide-react'
 import type { CalibrationRunSummary, CalibrationsResponse } from '../../types/api'
-import { DashboardPanel } from '../common/DashboardPanel'
-import { StatusBadge, type StatusTone } from '../common/StatusBadge'
+import { StatusPill, type StatusTone } from '../common/StatusBadge'
+import { formatMetric } from '../common/statusHelpers'
 
 export interface CalibrationDiagnosticsPanelProps {
   calibrations: CalibrationsResponse | null
@@ -9,19 +9,19 @@ export interface CalibrationDiagnosticsPanelProps {
   calibrationsLoading: boolean
   activeCalibrationRunId: string | null
   selectedCalibrationRunId: string
-  onSelectCalibrationRunId?: (runId: string) => void
-  canSelectRun?: boolean
+  onSelectCalibrationRunId: (runId: string) => void
+  canSelectRun: boolean
 }
 
-function getCalibrationBadge(run: CalibrationRunSummary): { label: string; tone: StatusTone } {
+function getCalibrationStatus(run: CalibrationRunSummary): { label: string; tone: StatusTone } {
   if (run.accepted) {
-    return { label: run.quality_status || 'PASS', tone: 'success' }
+    return { label: run.quality_status || 'PASS', tone: 'ok' }
   }
   if (run.failed) {
     return { label: run.quality_status || 'FAIL', tone: 'error' }
   }
   if (run.provisional) {
-    return { label: `${run.quality_status || 'UNKNOWN'} (PROVISIONAL)`, tone: 'warning' }
+    return { label: `${run.quality_status || 'UNKNOWN'} (provisional)`, tone: 'warning' }
   }
   return { label: run.quality_status || 'MISSING', tone: 'neutral' }
 }
@@ -33,171 +33,122 @@ export function CalibrationDiagnosticsPanel({
   activeCalibrationRunId,
   selectedCalibrationRunId,
   onSelectCalibrationRunId,
-  canSelectRun = false,
+  canSelectRun,
 }: CalibrationDiagnosticsPanelProps) {
   const runs = calibrations?.runs ?? []
+  let emptyText: string | null = null
+  if (!calibrations) {
+    emptyText = calibrationsLoading
+      ? 'Reading calibration results…'
+      : 'Calibration data is not available.'
+  } else if (runs.length === 0) {
+    emptyText = calibrations.directory_exists
+      ? 'No calibration runs found.'
+      : 'The calibration results folder does not exist yet.'
+  }
 
   return (
-    <DashboardPanel
-      title="Calibration Diagnostics"
-      subtitle={calibrations?.results_dir ?? 'data/calibration/results/'}
-      icon={<Ruler className="h-4 w-4" />}
-      headerExtra={
-        calibrations ? (
-          <div className="flex flex-wrap items-center gap-1.5">
-            <StatusBadge label={`${calibrations.accepted_count} PASS`} tone="success" />
-            <StatusBadge label={`${calibrations.provisional_count} PROV`} tone="warning" />
-            <StatusBadge label={`${calibrations.failed_count} FAIL`} tone="error" />
-          </div>
-        ) : (
-          <StatusBadge
-            label={calibrationsLoading ? 'SCANNING' : 'UNAVAILABLE'}
-            tone="neutral"
-          />
-        )
-      }
-    >
+    <div className="flex flex-col gap-4">
       {calibrationsError ? (
-        <div
-          role="alert"
-          className="mb-3 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200"
-        >
+        <p role="alert" className="note note-error">
           {calibrationsError}
-        </div>
+        </p>
       ) : null}
+      {calibrations ? (
+        <p className="font-mono text-caption break-all text-ink-2">
+          {calibrations.results_dir} · {calibrations.accepted_count} passed ·{' '}
+          {calibrations.provisional_count} provisional · {calibrations.failed_count} failed
+        </p>
+      ) : null}
+      {emptyText ? <p className="text-ink-2">{emptyText}</p> : null}
 
-      {!calibrations && !calibrationsError ? (
-        <div className="rounded-lg border border-dashed border-slate-700/70 bg-[#050A14]/40 px-4 py-8 text-center text-xs text-[#8295AD]">
-          {calibrationsLoading ? 'Inspecting calibration results directory...' : 'No calibration metadata available.'}
-        </div>
-      ) : runs.length === 0 ? (
-        <div className="rounded-lg border border-dashed border-slate-700/70 bg-[#050A14]/40 px-4 py-8 text-center text-xs text-[#8295AD]">
-          {calibrations?.directory_exists
-            ? 'No calibration runs found under results directory.'
-            : 'Calibration results directory does not exist yet.'}
-        </div>
-      ) : (
-        <div className="max-h-[340px] space-y-2.5 overflow-y-auto pr-0.5">
-          {runs.map((run) => {
-            const badge = getCalibrationBadge(run)
-            const isSelected = run.run_id === selectedCalibrationRunId
-            const isActiveInPipeline = run.run_id === activeCalibrationRunId
+      <ul className="flex flex-col gap-3">
+        {runs.map((run) => {
+          const status = getCalibrationStatus(run)
+          const isSelected = run.run_id === selectedCalibrationRunId
+          const isActive = run.run_id === activeCalibrationRunId
+          const details: Array<[string, string]> = [
+            ['RMS error', formatMetric(run.rms_reprojection_error_px, 3, ' px')],
+            [
+              'Image size',
+              run.image_width && run.image_height ? `${run.image_width}×${run.image_height}` : '—',
+            ],
+            ['Views', String(run.views_used ?? '—')],
+            ['Model', run.dist_model ?? '—'],
+            ['Date', run.calibration_date ?? '—'],
+          ]
+          const artifacts: Array<[string, boolean]> = [
+            ['Intrinsics', run.has_intrinsics],
+            ['Report', run.has_report],
+            ['Per-image CSV', run.has_per_image_errors],
+          ]
 
-            return (
-              <article
-                key={run.run_id}
-                className={`rounded-lg border p-3 text-xs transition ${
-                  isSelected || isActiveInPipeline
-                    ? 'border-[#00E5FF]/45 bg-[#050A14]/85'
-                    : 'border-slate-700/70 bg-[#050A14]/65'
-                }`}
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex min-w-0 items-center gap-2">
-                    <span className="truncate font-mono text-xs font-semibold text-[#EAF4FF]">
-                      {run.run_id}
-                    </span>
-                    {isActiveInPipeline ? (
-                      <StatusBadge label="ACTIVE" tone="cyan" />
-                    ) : isSelected ? (
-                      <StatusBadge label="SELECTED" tone="cyan" />
-                    ) : null}
-                  </div>
-
-                  <div className="flex items-center gap-2">
-                    <StatusBadge label={badge.label} tone={badge.tone} />
-                    {onSelectCalibrationRunId ? (
-                      <button
-                        type="button"
-                        onClick={() => onSelectCalibrationRunId(run.run_id)}
-                        disabled={!canSelectRun || !run.has_intrinsics}
-                        className="rounded border border-[#00E5FF]/30 bg-[#0B1326] px-2 py-0.5 text-[10px] font-medium text-[#00E5FF] transition hover:bg-[#00E5FF]/15 disabled:cursor-not-allowed disabled:opacity-40"
-                      >
-                        {isSelected ? 'Selected' : 'Use'}
-                      </button>
-                    ) : null}
-                  </div>
+          return (
+            <li
+              key={run.run_id}
+              className={`rounded-[10px] border p-3 ${
+                isSelected || isActive ? 'border-accent bg-surface' : 'border-line bg-surface-alt'
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="min-w-0 font-mono text-caption font-semibold break-all">
+                  {run.run_id}
+                </h3>
+                <div className="flex flex-wrap items-center gap-2">
+                  {isActive ? <StatusPill label="In use" tone="accent" /> : null}
+                  <StatusPill label={status.label} tone={status.tone} />
+                  <button
+                    type="button"
+                    onClick={() => onSelectCalibrationRunId(run.run_id)}
+                    disabled={!canSelectRun || !run.has_intrinsics}
+                    aria-pressed={isSelected}
+                    aria-label={`Use calibration ${run.run_id}`}
+                    className="btn btn-secondary"
+                  >
+                    {isSelected ? 'Selected' : 'Use'}
+                  </button>
                 </div>
+              </div>
 
-                {/* Numeric Calibration Details */}
-                <div className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1 font-mono text-[11px] text-[#8295AD] sm:grid-cols-4">
-                  <div>
-                    RMS Err:{' '}
-                    <span className="text-[#EAF4FF]">
-                      {run.rms_reprojection_error_px !== null
-                        ? `${run.rms_reprojection_error_px.toFixed(3)} px`
-                        : '--'}
-                    </span>
+              <dl className="mt-2 flex flex-wrap gap-x-6 gap-y-1 font-mono text-caption">
+                {details.map(([label, value]) => (
+                  <div key={label}>
+                    <dt className="inline text-ink-2">{label}: </dt>
+                    <dd className="inline">{value}</dd>
                   </div>
-                  <div>
-                    Size:{' '}
-                    <span className="text-[#EAF4FF]">
-                      {run.image_width && run.image_height
-                        ? `${run.image_width}×${run.image_height}`
-                        : '--'}
-                    </span>
-                  </div>
-                  <div>
-                    Views: <span className="text-[#EAF4FF]">{run.views_used ?? '--'}</span>
-                  </div>
-                  <div className="truncate">
-                    Model: <span className="text-[#EAF4FF]">{run.dist_model ?? '--'}</span>
-                  </div>
-                </div>
+                ))}
+              </dl>
 
-                {/* Artifacts Presence */}
-                <div className="mt-2 flex flex-wrap items-center gap-3 text-[11px] text-[#8295AD]">
-                  <span className="inline-flex items-center gap-1">
-                    <CheckCircle2
-                      className={`h-3 w-3 ${run.has_intrinsics ? 'text-emerald-400' : 'text-slate-600'}`}
-                    />
-                    intrinsics
-                  </span>
-                  <span className="inline-flex items-center gap-1">
-                    <CheckCircle2
-                      className={`h-3 w-3 ${run.has_report ? 'text-emerald-400' : 'text-slate-600'}`}
-                    />
-                    report
-                  </span>
-                  <span className="inline-flex items-center gap-1">
-                    <CheckCircle2
-                      className={`h-3 w-3 ${run.has_per_image_errors ? 'text-emerald-400' : 'text-slate-600'}`}
-                    />
-                    per-image CSV
-                  </span>
-                  {run.calibration_date ? (
-                    <span className="font-mono text-[10px]">Date: {run.calibration_date}</span>
-                  ) : null}
-                </div>
+              <ul className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-caption text-ink-2">
+                {artifacts.map(([label, present]) => (
+                  <li key={label} className="inline-flex items-center gap-1">
+                    {present ? (
+                      <Check aria-hidden="true" className="h-4 w-4 text-sage-ink" />
+                    ) : (
+                      <Minus aria-hidden="true" className="h-4 w-4" />
+                    )}
+                    {label}
+                    {present ? '' : ' missing'}
+                  </li>
+                ))}
+              </ul>
 
-                {/* Explicit Failed Checks / Warnings / Parse Errors */}
-                {run.error || run.failed_checks.length > 0 || run.warnings.length > 0 ? (
-                  <div className="mt-2.5 space-y-1.5 rounded-md border border-amber-500/35 bg-amber-500/8 px-2.5 py-2 text-[11px]">
-                    {run.error ? (
-                      <p className="flex items-start gap-1.5 text-rose-300">
-                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                        <span>{run.error}</span>
-                      </p>
-                    ) : null}
-                    {run.failed_checks.length > 0 ? (
-                      <p className="text-rose-300">
-                        <strong>Failed checks:</strong> {run.failed_checks.join(', ')}
-                      </p>
-                    ) : null}
-                    {run.warnings.length > 0 ? (
-                      <ul className="list-disc space-y-0.5 pl-4 text-amber-200">
-                        {run.warnings.map((warning, idx) => (
-                          <li key={idx}>{warning}</li>
-                        ))}
-                      </ul>
-                    ) : null}
-                  </div>
-                ) : null}
-              </article>
-            )
-          })}
-        </div>
-      )}
-    </DashboardPanel>
+              {run.error || run.failed_checks.length > 0 ? (
+                <p className="note note-error mt-2">
+                  {run.error ?? `Failed checks: ${run.failed_checks.join(', ')}`}
+                </p>
+              ) : null}
+              {run.warnings.length > 0 ? (
+                <ul className="note note-warning mt-2">
+                  {run.warnings.map((warning) => (
+                    <li key={warning}>{warning}</li>
+                  ))}
+                </ul>
+              ) : null}
+            </li>
+          )
+        })}
+      </ul>
+    </div>
   )
 }

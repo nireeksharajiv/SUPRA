@@ -18,19 +18,19 @@ export function deriveBackendStatus(
   isLoading: boolean,
 ): DerivedStatusIndicator {
   if (error) {
-    return { label: 'OFFLINE', tone: 'error', detail: error }
+    return { label: 'Backend offline', tone: 'error', detail: error }
   }
   if (!data) {
     return {
-      label: isLoading ? 'CONNECTING' : 'UNKNOWN',
+      label: isLoading ? 'Connecting…' : 'Backend unknown',
       tone: 'neutral',
       detail: 'Checking FastAPI health endpoint',
     }
   }
   return {
-    label: `ONLINE v${data.backend_version}`,
-    tone: data.status === 'ok' ? 'success' : 'warning',
-    detail: `${data.application} API (${data.status.toUpperCase()}) · Python ${data.python_version}`,
+    label: data.status === 'ok' ? 'Backend online' : 'Backend degraded',
+    tone: data.status === 'ok' ? 'ok' : 'warning',
+    detail: `${data.application} API v${data.backend_version} (${data.status}) · Python ${data.python_version}`,
   }
 }
 
@@ -40,7 +40,7 @@ export function deriveSystemHealthStatus(
 ): DerivedStatusIndicator {
   if (error || !data) {
     return {
-      label: error ? 'UNREACHABLE' : 'CHECKING',
+      label: error ? 'System unreachable' : 'Checking system…',
       tone: error ? 'error' : 'neutral',
       detail: error ?? 'Inspecting OpenCV and PyTorch availability',
     }
@@ -49,20 +49,20 @@ export function deriveSystemHealthStatus(
   const torchReady = data.pytorch.available
   if (data.status === 'ok' && cvReady && torchReady) {
     return {
-      label: 'HEALTHY',
-      tone: 'success',
+      label: 'System healthy',
+      tone: 'ok',
       detail: `OpenCV ${data.opencv.version ?? '?'} · PyTorch ${data.pytorch.version ?? '?'}`,
     }
   }
   if (data.status === 'ok' && cvReady) {
     return {
-      label: 'PARTIAL (NO TORCH)',
+      label: 'PyTorch missing',
       tone: 'warning',
       detail: 'OpenCV ArUco ready; PyTorch unavailable',
     }
   }
   return {
-    label: 'DEGRADED',
+    label: 'System degraded',
     tone: 'warning',
     detail: `OpenCV=${String(data.opencv.available)} · PyTorch=${String(data.pytorch.available)}`,
   }
@@ -75,36 +75,36 @@ export function deriveCameraStatus(
   if (pipeline?.running) {
     if (pipeline.stream.is_connected && pipeline.has_frame) {
       return {
-        label: `STREAMING ${pipeline.stream.received_fps.toFixed(1)} FPS`,
-        tone: 'success',
+        label: `Camera live · ${pipeline.stream.received_fps.toFixed(0)} fps`,
+        tone: 'ok',
         detail: `${pipeline.stream.frames_received} frames received`,
       }
     }
     return {
-      label: pipeline.stream.state || 'CONNECTING',
+      label: 'Camera connecting',
       tone: 'warning',
-      detail: pipeline.stream.last_error ?? 'Pipeline running; waiting for usable stream frame',
+      detail: pipeline.stream.last_error ?? `Waiting for a usable frame (${pipeline.stream.state || 'connecting'})`,
     }
   }
   if (!config) {
-    return { label: 'OFFLINE', tone: 'neutral', detail: 'Stream configuration unavailable' }
+    return { label: 'Camera unknown', tone: 'neutral', detail: 'Stream configuration unavailable' }
   }
   if (config.status === 'missing' || config.status === 'invalid') {
     return {
-      label: `CONFIG ${config.status.toUpperCase()}`,
+      label: 'Camera config error',
       tone: 'error',
       detail: config.error ?? 'Stream configuration requires repair',
     }
   }
   if (!config.configured) {
     return {
-      label: 'URL UNCONFIRMED',
+      label: 'Camera URL not set',
       tone: 'warning',
       detail: 'Camera URL missing or PHONE_IP placeholder in config/stream_config.json',
     }
   }
   return {
-    label: 'IDLE (READY)',
+    label: 'Camera idle',
     tone: 'neutral',
     detail: config.stream_url ?? 'Stream configured',
   }
@@ -115,23 +115,23 @@ export function derivePipelineStatus(
   error: string | null,
 ): DerivedStatusIndicator {
   if (error && !pipeline) {
-    return { label: 'UNREACHABLE', tone: 'error', detail: error }
+    return { label: 'Unreachable', tone: 'error', detail: error }
   }
   if (!pipeline) {
-    return { label: 'UNKNOWN', tone: 'neutral', detail: 'Awaiting pipeline status' }
+    return { label: 'Unknown', tone: 'neutral', detail: 'Awaiting pipeline status' }
   }
   switch (pipeline.status) {
     case 'running':
-      return { label: 'RUNNING', tone: 'success', detail: pipeline.started_at_utc ?? 'Active' }
+      return { label: 'Running', tone: 'ok', detail: pipeline.started_at_utc ?? 'Active' }
     case 'starting':
-      return { label: 'STARTING', tone: 'cyan', detail: 'Initializing vision subsystems' }
+      return { label: 'Starting…', tone: 'accent', detail: 'Initializing vision subsystems' }
     case 'stopping':
-      return { label: 'STOPPING', tone: 'warning', detail: 'Shutting down workers cleanly' }
+      return { label: 'Stopping…', tone: 'warning', detail: 'Shutting down workers cleanly' }
     case 'error':
-      return { label: 'ERROR', tone: 'error', detail: pipeline.last_error ?? 'Pipeline error' }
+      return { label: 'Error', tone: 'error', detail: pipeline.last_error ?? 'Pipeline error' }
     case 'idle':
     default:
-      return { label: 'IDLE', tone: 'neutral', detail: 'Vision pipeline stopped' }
+      return { label: 'Idle', tone: 'neutral', detail: 'Vision pipeline stopped' }
   }
 }
 
@@ -141,23 +141,23 @@ export function deriveImuStatus(
 ): DerivedStatusIndicator {
   if (error) {
     return {
-      label: 'UNREACHABLE',
+      label: 'IMU unreachable',
       tone: 'error',
       detail: imuStatus ? `${error} (cached status may be stale)` : error,
     }
   }
   if (!imuStatus) {
-    return { label: 'UNKNOWN', tone: 'neutral', detail: 'Awaiting IMU service status' }
+    return { label: 'IMU unknown', tone: 'neutral', detail: 'Awaiting IMU service status' }
   }
   if (imuStatus.connected) {
     return {
-      label: `CONNECTED (${imuStatus.active_clients})`,
-      tone: 'success',
-      detail: `${imuStatus.packets_accepted} packets accepted`,
+      label: 'IMU connected',
+      tone: 'ok',
+      detail: `${imuStatus.active_clients} client(s) · ${imuStatus.packets_accepted} packets accepted`,
     }
   }
   return {
-    label: 'DISCONNECTED',
+    label: 'IMU disconnected',
     tone: 'neutral',
     detail:
       imuStatus.packets_accepted > 0

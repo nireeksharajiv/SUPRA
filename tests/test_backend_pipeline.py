@@ -761,6 +761,74 @@ class TestBackendPipeline(unittest.TestCase):
             self.assertEqual(idle_status["config"]["calibration_run_id"], "run_sync")
             self.assertTrue(idle_status["config"]["record_pose_csv"])
 
+    def test_supra_marker_ids_accepted_and_others_rejected(self) -> None:
+        self._write_config({"stream_url": "http://10.200.4.79:8080/video"})
+        centers = [(110, 120), (320, 120), (530, 120), (110, 350), (320, 350), (530, 350)]
+        frame = _marker_jpeg(list(zip((0, 1, 2, 3, 4, 17), centers)))
+        app = self._make_app(frames=[frame])
+        with TestClient(app) as client:
+            for payload, expected in (({}, [0, 1, 2, 3, 4]), ({"ids": [4, 17]}, [4])):
+                with self.subTest(payload=payload):
+                    self.assertEqual(client.post("/api/pipeline/start", json=payload).status_code, 200)
+                    self.assertTrue(_wait_until(
+                        lambda: client.get("/api/pipeline/status").json()["detection"]["current_detections"]))
+                    st = client.get("/api/pipeline/status").json()
+                    self.assertEqual(st["config"]["allowed_ids"], expected)
+                    self.assertEqual(st["detection"]["current_ids"], expected)
+                    self.assertEqual(
+                        [d["marker_id"] for d in st["detection"]["current_detections"]], expected)
+                    self.assertNotIn("17", st["detection"]["per_id"])
+                    client.post("/api/pipeline/stop")
+            only_17 = client.post("/api/pipeline/start", json={"ids": [17]})
+            self.assertEqual(only_17.status_code, 400)
+            self.assertIn("not SUPRA markers", only_17.json()["detail"])
+
+    def test_readings_expire_two_seconds_after_the_last_frame(self) -> None:
+        self._write_config({"stream_url": "http://10.200.4.79:8080/video"})
+        _write_intrinsics(self.results_dir, "run_pass", quality_status="PASS")
+        readers: list[FakeStreamReader] = []
+        jpeg = _projected_pose_jpeg(marker_id=4, side_m=0.093)
+        app = self._make_app(frames=[jpeg], created_readers=readers)
+
+        def status() -> dict:
+            return client.get("/api/pipeline/status").json()
+
+        with TestClient(app) as client:
+            client.post("/api/pipeline/start",
+                        json={"calibration_run_id": "run_pass", "marker_size_m": 0.093})
+            self.assertTrue(_wait_until(lambda: status()["pose"]["current_poses"]))
+            time.sleep(2.3)                                  # frames keep coming: stays live
+            live = status()
+            self.assertTrue(live["pose"]["current_poses"][0]["valid"])
+            self.assertAlmostEqual(live["pose"]["current_poses"][0]["distance_m"], 0.653, delta=0.02)
+
+            readers[0]._stop.set()                           # frames stop; still "connected"
+            frozen_at = time.monotonic()
+            marked = client.get("/api/video/snapshot").content
+            service = client.app.state.vision_pipeline
+            revision = service._preview_rev
+            self.assertTrue(status()["detection"]["current_detections"])
+            self.assertTrue(_wait_until(lambda: not status()["detection"]["current_detections"]))
+            self.assertAlmostEqual(time.monotonic() - frozen_at, 2.0, delta=0.4)
+            self.assertTrue(_wait_until(lambda: not status()["detection"]["current_ids"], timeout=0.5))
+            lost = status()
+            self.assertTrue(lost["running"])
+            self.assertEqual(lost["detection"]["current_ids"], [])
+            self.assertEqual(lost["pose"]["current_poses"], [])
+            self.assertGreater(lost["detection"]["per_id"]["4"]["frames_seen"], 0)
+
+            # An open video page receives a new picture, without the drawn marker and pose.
+            frame = service.wait_for_frame(revision + 1, timeout=2.0)
+            self.assertIsNotNone(frame)
+            clean, drawn, shown = (
+                cv2.resize(cv2.imdecode(np.frombuffer(b, np.uint8), 1), (960, 540)).astype(int)[200:]
+                for b in (jpeg, marked, frame[0])
+            )
+            self.assertGreater(np.abs(drawn - clean).max(), 100)
+            self.assertLess(np.abs(shown - clean).max(), 80)
+            self.assertLess(np.abs(shown - clean).mean(), np.abs(drawn - clean).mean() / 3)
+            client.post("/api/pipeline/stop")
+
 
 if __name__ == "__main__":
     unittest.main()
