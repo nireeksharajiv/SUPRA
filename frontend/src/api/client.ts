@@ -6,6 +6,8 @@ export type ApiErrorKind = 'http' | 'timeout' | 'abort' | 'network' | 'parse'
 
 export type QueryParamValue = string | number | boolean | null | undefined
 
+const API_BASE_URL = import.meta.env.VITE_API_BASE_URL?.trim().replace(/\/+$/, '') ?? ''
+
 export interface RequestOptions {
   method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
   body?: unknown
@@ -60,8 +62,9 @@ export function formatApiError(error: unknown): string {
 }
 
 export function buildApiUrl(path: string, query?: Record<string, QueryParamValue>): string {
+  const url = `${API_BASE_URL}${path}`
   if (!query) {
-    return path
+    return url
   }
   const params = new URLSearchParams()
   for (const [key, value] of Object.entries(query)) {
@@ -71,10 +74,20 @@ export function buildApiUrl(path: string, query?: Record<string, QueryParamValue
   }
   const serialized = params.toString()
   if (serialized.length === 0) {
+    return url
+  }
+  const separator = url.includes('?') ? '&' : '?'
+  return `${url}${separator}${serialized}`
+}
+
+export function buildWebSocketUrl(path: string): string {
+  if (!API_BASE_URL) {
     return path
   }
-  const separator = path.includes('?') ? '&' : '?'
-  return `${path}${separator}${serialized}`
+  const url = new URL(API_BASE_URL)
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
+  url.pathname = `${url.pathname.replace(/\/+$/, '')}${path}`
+  return url.toString()
 }
 
 function formatValidationItems(items: FastApiValidationErrorItem[]): string {

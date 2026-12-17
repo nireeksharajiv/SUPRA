@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import json
 import math
+import os
 import platform
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -148,30 +149,40 @@ def _has_sensitive_data(obj: Any) -> bool:
 
 def _read_stream_config(config_path: Path, repo_root: Path) -> StreamConfigResponse:
     display_path = _format_display_path(config_path, repo_root)
-    if not config_path.is_file():
-        return StreamConfigResponse(
-            status="missing",
-            configured=False,
-            config_path=display_path,
-            error="Stream configuration file not found.",
-        )
-    try:
-        if config_path.stat().st_size == 0:
+    environment_url = os.environ.get("SUPRA_STREAM_URL", "").strip()
+    if environment_url:
+        data = {
+            "stream_url": environment_url,
+            "reader": {
+                "username": os.environ.get("SUPRA_STREAM_USERNAME"),
+                "password": os.environ.get("SUPRA_STREAM_PASSWORD"),
+            },
+        }
+    else:
+        if not config_path.is_file():
             return StreamConfigResponse(
                 status="missing",
                 configured=False,
                 config_path=display_path,
-                error="Stream configuration file is empty.",
+                error="Stream configuration file not found.",
             )
-        raw_text = config_path.read_text(encoding="utf-8-sig")
-        data = json.loads(raw_text)
-    except (OSError, ValueError):
-        return StreamConfigResponse(
-            status="invalid",
-            configured=False,
-            config_path=display_path,
-            error="Stream configuration could not be parsed as valid JSON.",
-        )
+        try:
+            if config_path.stat().st_size == 0:
+                return StreamConfigResponse(
+                    status="missing",
+                    configured=False,
+                    config_path=display_path,
+                    error="Stream configuration file is empty.",
+                )
+            raw_text = config_path.read_text(encoding="utf-8-sig")
+            data = json.loads(raw_text)
+        except (OSError, ValueError):
+            return StreamConfigResponse(
+                status="invalid",
+                configured=False,
+                config_path=display_path,
+                error="Stream configuration could not be parsed as valid JSON.",
+            )
 
     if not isinstance(data, dict):
         return StreamConfigResponse(
@@ -429,7 +440,7 @@ def get_health() -> HealthResponse:
     summary="Inspect sanitized stream configuration",
 )
 def get_config(request: Request) -> StreamConfigResponse:
-    """Safely read config/stream_config.json without exposing credentials."""
+    """Safely read the configured stream without exposing credentials."""
     config_path: Path = request.app.state.stream_config_path
     repo_root: Path = request.app.state.repo_root
     return _read_stream_config(config_path, repo_root)

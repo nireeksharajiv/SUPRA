@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import logging
+import os
 import math
 from pathlib import Path
 import threading
@@ -135,11 +136,15 @@ class VisionPipelineService:
         self,
         *,
         repo_root: Path,
+        runtime_data_dir: Optional[Path] = None,
         stream_config_path: Path,
         calibration_results_dir: Path,
         reader_factory: Optional[Callable[..., Any]] = None,
     ) -> None:
         self._repo_root = Path(repo_root)
+        self._runtime_data_dir = (
+            Path(runtime_data_dir) if runtime_data_dir is not None else self._repo_root / "data"
+        )
         self._stream_config_path = Path(stream_config_path)
         self._calibration_results_dir = Path(calibration_results_dir)
         self._reader_factory = reader_factory
@@ -195,16 +200,26 @@ class VisionPipelineService:
         stream_config_path: Optional[Path] = None,
     ) -> _ValidatedStreamConfig:
         path = Path(stream_config_path) if stream_config_path is not None else self._stream_config_path
-        if not path.is_file():
-            raise PipelineError(400, "Stream configuration file not found.")
-        try:
-            if path.stat().st_size == 0:
-                raise PipelineError(400, "Stream configuration file is empty.")
-            data = json.loads(path.read_text(encoding="utf-8-sig"))
-        except PipelineError:
-            raise
-        except (OSError, ValueError) as exc:
-            raise PipelineError(400, "Stream configuration is not valid JSON.") from exc
+        environment_url = os.environ.get("SUPRA_STREAM_URL", "").strip()
+        if environment_url:
+            data = {
+                "stream_url": environment_url,
+                "reader": {
+                    "username": os.environ.get("SUPRA_STREAM_USERNAME") or None,
+                    "password": os.environ.get("SUPRA_STREAM_PASSWORD") or None,
+                },
+            }
+        else:
+            if not path.is_file():
+                raise PipelineError(400, "Stream configuration file not found.")
+            try:
+                if path.stat().st_size == 0:
+                    raise PipelineError(400, "Stream configuration file is empty.")
+                data = json.loads(path.read_text(encoding="utf-8-sig"))
+            except PipelineError:
+                raise
+            except (OSError, ValueError) as exc:
+                raise PipelineError(400, "Stream configuration is not valid JSON.") from exc
 
         if not isinstance(data, dict):
             raise PipelineError(400, "Stream configuration root must be a JSON object.")
@@ -475,7 +490,7 @@ class VisionPipelineService:
 
                 pose_csv_rel: Optional[str] = None
                 if request.record_pose_csv and pose_estimator is not None:
-                    log_dir = self._repo_root / "data" / "logs" / "pose"
+                    log_dir = self._runtime_data_dir / "logs" / "pose"
                     csv_path = default_pose_csv_path(log_dir=str(log_dir))
                     pose_logger = PoseCsvLogger(csv_path)
                     pose_csv_rel = _format_rel_path(Path(pose_logger.path), self._repo_root)

@@ -220,11 +220,11 @@ def _log_rows(
 
 
 def _telemetry_rows(
-    repo_root: Path, times: Sequence[datetime]
+    repo_root: Path, times: Sequence[datetime], runtime_data_dir: Optional[Path] = None
 ) -> Tuple[List[List[str]], Dict[str, int]]:
     """Original log values around each inspection, with their source file and row."""
     windows = [(moment - TELEMETRY_MARGIN, moment + TELEMETRY_MARGIN) for moment in times]
-    logs = repo_root / "data" / "logs"
+    logs = (runtime_data_dir or repo_root / "data") / "logs"
     found: List[Tuple[datetime, List[str]]] = []
 
     def stamp(moment: datetime) -> str:
@@ -384,24 +384,42 @@ def _score_chart(records: Sequence[InspectionRecord]) -> str:
     )
 
 
-def resolve_image(repo_root: Path, record: InspectionRecord) -> Optional[Path]:
+def resolve_image(
+    repo_root: Path,
+    record: InspectionRecord,
+    *,
+    runtime_data_dir: Optional[Path] = None,
+) -> Optional[Path]:
     """The source image, only if it is still byte for byte the one that was inspected."""
     if not record.image_path or not record.image_sha256:
         return None
-    path = Path(record.image_path)
-    path = path if path.is_absolute() else repo_root / path
-    try:
-        matches = hashlib.sha256(path.read_bytes()).hexdigest() == record.image_sha256
-    except OSError:
-        return None
-    return path if matches else None
+    recorded_path = Path(record.image_path)
+    if recorded_path.is_absolute():
+        candidates = [recorded_path]
+    else:
+        candidates = [repo_root / recorded_path]
+        if runtime_data_dir is not None:
+            candidates.insert(0, runtime_data_dir / recorded_path)
+            if recorded_path.parts[:1] == ("data",):
+                candidates.append(runtime_data_dir.parent / recorded_path)
+    for path in candidates:
+        try:
+            if hashlib.sha256(path.read_bytes()).hexdigest() == record.image_sha256:
+                return path
+        except OSError:
+            continue
+    return None
 
 
-def _embedded_image(repo_root: Path, record: InspectionRecord) -> str:
+def _embedded_image(
+    repo_root: Path,
+    record: InspectionRecord,
+    runtime_data_dir: Optional[Path] = None,
+) -> str:
     import cv2
     import numpy as np
 
-    path = resolve_image(repo_root, record)
+    path = resolve_image(repo_root, record, runtime_data_dir=runtime_data_dir)
     image = None
     if path is not None:
         image = cv2.imdecode(np.frombuffer(path.read_bytes(), np.uint8), cv2.IMREAD_COLOR)
@@ -466,7 +484,11 @@ def _position(record: InspectionRecord) -> str:
     )
 
 
-def _card(repo_root: Path, record: InspectionRecord) -> str:
+def _card(
+    repo_root: Path,
+    record: InspectionRecord,
+    runtime_data_dir: Optional[Path] = None,
+) -> str:
     facts = [
         ("Model prediction", _result(record)),
         ("Human label", _text(record.human_verified_label, "Not checked by a person")),
@@ -483,7 +505,7 @@ def _card(repo_root: Path, record: InspectionRecord) -> str:
     title = f"Panel {escape(record.panel_id)}" if record.panel_id else "Panel not identified"
     details = "".join(f"<dt>{name}</dt><dd>{value}</dd>" for name, value in facts)
     return (
-        f'<section class="card"><div>{_embedded_image(repo_root, record)}</div>'
+        f'<section class="card"><div>{_embedded_image(repo_root, record, runtime_data_dir)}</div>'
         f"<div><h3>{title}</h3><dl>{details}</dl></div></section>"
     )
 
@@ -640,12 +662,13 @@ def _build_html(
     records: Sequence[InspectionRecord],
     telemetry: Dict[str, int],
     generated_at: datetime,
+    runtime_data_dir: Optional[Path] = None,
 ) -> str:
     stats = statistics(records)
     times = [r.inspection_timestamp_ist for r in records]
     thresholds = sorted({r.decision_threshold_pct for r in records if r.decision_threshold_pct})
     threshold = ", ".join(f"{value:g}%" for value in thresholds) or "unavailable"
-    cards = "".join(_card(repo_root, record) for record in records)
+    cards = "".join(_card(repo_root, record, runtime_data_dir) for record in records)
     findings = _table(
         ["Panel", "Condition", "Recommended action"],
         [
@@ -689,6 +712,15 @@ result as a first screen and not as a final decision.</p>
 
 
 def find_pdf_browser() -> Optional[Path]:
+    configured = os.environ.get("SUPRA_PDF_BROWSER", "").strip()
+    if configured:
+        browser = Path(configured).expanduser()
+        if browser.is_file():
+            return browser
+        found = shutil.which(configured)
+        if found:
+            return Path(found)
+        logger.warning("Configured SUPRA_PDF_BROWSER was not found: %s", configured)
     for variable in ("ProgramFiles(x86)", "ProgramFiles", "LocalAppData"):
         base = os.environ.get(variable)
         if not base:
@@ -721,6 +753,7 @@ def _print_pdf(html: str, target: Path) -> None:
                 str(browser),
                 "--headless=new",
                 "--disable-gpu",
+                "--no-sandbox",
                 "--no-first-run",
                 f"--user-data-dir={Path(temp) / 'profile'}",
                 "--no-pdf-header-footer",
@@ -742,17 +775,21 @@ def write_report(
     folder: Path,
     *,
     repo_root: Path,
+    runtime_data_dir: Optional[Path] = None,
     records: Sequence[InspectionRecord],
     times: Sequence[datetime],
     generated_at: datetime,
 ) -> Optional[str]:
     """Write all report files. Returns why the PDF is missing, or None if it was made."""
     _write_csv(folder / RECORDS_CSV, RECORD_COLUMNS, map(_record_row, records))
-    rows, counts = _telemetry_rows(repo_root, times)
+    rows, counts = _telemetry_rows(repo_root, times, runtime_data_dir)
     _write_csv(folder / TELEMETRY_CSV, TELEMETRY_COLUMNS, rows)
     pdf_error = None
     try:
-        _print_pdf(_build_html(repo_root, records, counts, generated_at), folder / REPORT_PDF)
+        _print_pdf(
+            _build_html(repo_root, records, counts, generated_at, runtime_data_dir),
+            folder / REPORT_PDF,
+        )
     except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
         logger.exception("Could not create the PDF for %s", folder.name)
         pdf_error = str(exc) or type(exc).__name__

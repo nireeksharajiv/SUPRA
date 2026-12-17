@@ -89,6 +89,7 @@ class ImuService:
         self,
         *,
         repo_root: Path,
+        runtime_data_dir: Optional[Path] = None,
         history_size: int = DEFAULT_HISTORY_SIZE,
         enable_csv_logging: bool = True,
         max_payload_bytes: int = MAX_IMU_PAYLOAD_BYTES,
@@ -99,6 +100,9 @@ class ImuService:
             raise ValueError("max_payload_bytes must be >= 1")
 
         self._repo_root = Path(repo_root)
+        self._runtime_data_dir = (
+            Path(runtime_data_dir) if runtime_data_dir is not None else self._repo_root / "data"
+        )
         self._history_size = int(history_size)
         self._csv_logging_enabled = bool(enable_csv_logging)
         self._max_payload_bytes = int(max_payload_bytes)
@@ -183,7 +187,7 @@ class ImuService:
         if self._csv_file is not None and not self._csv_file.closed:
             return
 
-        log_dir = self._repo_root / "data" / "logs" / "imu"
+        log_dir = self._runtime_data_dir / "logs" / "imu"
         log_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         candidate = log_dir / f"imu_{stamp}.csv"

@@ -174,6 +174,62 @@ class TestInspections(unittest.TestCase):
         image = self.client.get(f"/api/inspections/{record['inspection_id']}/image")
         self.assertEqual(image.content, self.frames[0])
 
+    def test_runtime_data_directory_persists_images_reports_and_downloads(self) -> None:
+        runtime_temp = tempfile.TemporaryDirectory()
+        self.addCleanup(runtime_temp.cleanup)
+        runtime_dir = Path(runtime_temp.name)
+        app = create_app(
+            repo_root=self.root,
+            runtime_data_dir=runtime_dir,
+            calibration_results_dir=self.root / "data" / "calibration" / "results",
+            reader_factory=lambda url, **kw: FakeStreamReader(url, frames=self.frames, **kw),
+            gps_host="127.0.0.1",
+            gps_port=0,
+        )
+        with TestClient(app) as client:
+            started = client.post(
+                "/api/pipeline/start",
+                json={"calibration_run_id": "run_pass", "ml_mode": "none"},
+            )
+            self.assertEqual(started.status_code, 200, started.text)
+            self.assertTrue(
+                _wait_until(
+                    lambda: client.get("/api/pipeline/status").json()["detection"][
+                        "frames_processed"
+                    ]
+                    > 2
+                )
+            )
+
+            saved = client.post("/api/inspections", json={})
+            self.assertEqual(saved.status_code, 201, saved.text)
+            record = saved.json()
+            image_path = (
+                runtime_dir / record["image_path"]
+            )
+            self.assertEqual(image_path.read_bytes(), self.frames[0])
+            self.assertEqual(
+                client.get(f"/api/inspections/{record['inspection_id']}/image").content,
+                self.frames[0],
+            )
+
+            created = client.post("/api/inspections/reports")
+            self.assertEqual(created.status_code, 201, created.text)
+            report_id = created.json()["report_id"]
+            records_path = (
+                runtime_dir
+                / "logs"
+                / "inspections"
+                / report_id
+                / report.RECORDS_CSV
+            )
+            self.assertTrue(records_path.is_file())
+            downloaded = client.get(
+                f"/api/inspections/reports/{report_id}/{report.RECORDS_CSV}"
+            )
+            self.assertEqual(downloaded.status_code, 200)
+            self.assertIn(record["inspection_id"], downloaded.text)
+
     def test_changed_image_is_not_served(self) -> None:
         self.start()
         record = self.save()

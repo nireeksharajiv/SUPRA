@@ -130,6 +130,49 @@ class TestBackendGps(unittest.TestCase):
                 self.assertFalse(status["is_fresh"])
                 self.assertEqual(status["latest"]["latitude"], 12.345)
 
+    def test_fastapi_websocket_ingress_uses_shared_public_port(self) -> None:
+        runtime_dir = Path(self._tmp.name) / "persistent"
+        app = create_app(
+            repo_root=Path(self._tmp.name) / "websocket",
+            runtime_data_dir=runtime_dir,
+            gps_ingress="websocket",
+            cors_origins=("https://supra.example",),
+        )
+        with TestClient(app) as client:
+            preflight = client.options(
+                "/api/gps/latest",
+                headers={
+                    "Origin": "https://supra.example",
+                    "Access-Control-Request-Method": "GET",
+                },
+            )
+            self.assertEqual(preflight.status_code, 200)
+            self.assertEqual(
+                preflight.headers["access-control-allow-origin"], "https://supra.example"
+            )
+            self.assertIsNone(app.state.gps_telemetry_service.bound_ports["gps"])
+
+            with client.websocket_connect(
+                "/ws/gps", headers={"origin": "https://supra.example"}
+            ) as websocket:
+                websocket.send_json(gps_fix())
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    latest = client.get("/api/gps/latest").json()
+                    if latest["available"]:
+                        break
+                    time.sleep(0.01)
+                self.assertTrue(latest["available"])
+                self.assertEqual(latest["latitude"], 12.345)
+
+            self.assertEqual(
+                client.get("/api/gps/status").json()["connection_status"], "disconnected"
+            )
+
+        gps_logs = list((runtime_dir / "logs" / "gps").glob("gps_ws_*.csv"))
+        self.assertEqual(len(gps_logs), 1)
+        self.assertIn("12.345", gps_logs[0].read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

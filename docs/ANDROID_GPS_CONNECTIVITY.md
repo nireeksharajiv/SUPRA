@@ -67,6 +67,16 @@ $backendLanAddress = '192.168.1.25' # Replace with the computer's current LAN ad
 The phone must be able to open `http://${backendLanAddress}:8000` and
 `ws://${backendLanAddress}:8766`.
 
+## Cloud WebSocket endpoints
+
+When the backend is deployed with `SUPRA_GPS_INGRESS=websocket`, GPS JSON
+messages use the FastAPI listener at `/ws/gps`; IMU continues to use
+`/ws/telemetry`. The Android sender should connect to
+`wss://<render-host>/ws/gps` and `wss://<render-host>/ws/telemetry` respectively.
+This keeps both protocols on Render's single public web-service port. Configure
+the Render service's `SUPRA_CORS_ORIGINS` for browser origins; it does not
+authenticate Android clients.
+
 Build the Android app with the backend computer's current LAN address:
 
 ```powershell

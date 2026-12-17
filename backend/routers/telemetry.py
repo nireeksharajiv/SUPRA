@@ -8,10 +8,17 @@ from fastapi import APIRouter, Query, Request, WebSocket, WebSocketDisconnect
 
 from backend.schemas import ImuHistoryResponse, ImuLatestResponse, ImuStatusResponse
 from backend.services.imu_service import ImuService
+from supra_core.telemetry.state import TelemetryState
 
 logger = logging.getLogger("supra.backend.telemetry")
 
 router = APIRouter(tags=["Telemetry"])
+
+
+def _check_websocket_origin(websocket: WebSocket) -> bool:
+    allowed_origins: tuple[str, ...] = websocket.app.state.cors_origins
+    origin = websocket.headers.get("origin")
+    return not allowed_origins or origin is None or origin in allowed_origins
 
 
 def _get_imu_service(request: Request) -> ImuService:
@@ -21,6 +28,9 @@ def _get_imu_service(request: Request) -> ImuService:
 @router.websocket("/ws/telemetry")
 async def imu_telemetry_websocket(websocket: WebSocket) -> None:
     """Ingest Android IMU JSON packets over FastAPI's ASGI WebSocket server."""
+    if not _check_websocket_origin(websocket):
+        await websocket.close(code=1008)
+        return
     service: ImuService = websocket.app.state.imu_service
     await websocket.accept()
     session = service.open_connection()
@@ -41,6 +51,38 @@ async def imu_telemetry_websocket(websocket: WebSocket) -> None:
         logger.warning("Unexpected IMU WebSocket error: %s", exc)
     finally:
         service.close_connection(session)
+
+
+@router.websocket("/ws/gps")
+async def gps_telemetry_websocket(websocket: WebSocket) -> None:
+    """Ingest Android GPS JSON packets through the public FastAPI listener."""
+    if not _check_websocket_origin(websocket):
+        await websocket.close(code=1008)
+        return
+    service = websocket.app.state.gps_telemetry_service
+    state: TelemetryState = websocket.app.state.gps_state
+    if not service.accepts_external_gps:
+        await websocket.close(code=1013)
+        return
+    if not state.can_accept_connection("gps"):
+        await websocket.close(code=1013)
+        return
+
+    state.set_connection("gps", True)
+    try:
+        await websocket.accept()
+        while True:
+            event = await websocket.receive()
+            if event.get("type") == "websocket.disconnect":
+                break
+            if event.get("text") is not None:
+                service.handle_gps_payload(event["text"])
+            elif event.get("bytes") is not None:
+                service.handle_gps_payload(event["bytes"])
+    except WebSocketDisconnect:
+        pass
+    finally:
+        state.set_connection("gps", False)
 
 
 @router.get(

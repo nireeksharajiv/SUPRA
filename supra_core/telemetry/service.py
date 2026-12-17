@@ -51,6 +51,7 @@ class TelemetryService:
         self._gps_display_task: asyncio.Task | None = None
         self._close_lock = asyncio.Lock()
         self._started = False
+        self._gps_external_ingress = False
 
     @property
     def bound_ports(self) -> dict[str, int | None]:
@@ -65,7 +66,11 @@ class TelemetryService:
             return None
         return int(server.sockets[0].getsockname()[1])
 
-    async def start(self) -> None:
+    @property
+    def accepts_external_gps(self) -> bool:
+        return self._gps_external_ingress
+
+    async def start(self, *, gps_external_ingress: bool = False) -> None:
         if self._started or self._imu_server is not None or self._gps_server is not None:
             raise RuntimeError("telemetry service is already started")
         if self.imu_receiver is None and self.gps_receiver_module is None:
@@ -78,6 +83,7 @@ class TelemetryService:
             self.state.set_receiver_status("gps", "starting")
         else:
             self.state.set_receiver_status("gps", "unavailable")
+        self._gps_external_ingress = gps_external_ingress
         try:
             if self.imu_receiver is not None:
                 self._imu_csv_file, imu_writer = self.imu_receiver.create_csv_logger(self.imu_log_dir)
@@ -95,7 +101,10 @@ class TelemetryService:
             if self.gps_receiver_module is not None:
                 self._gps_receiver = self.gps_receiver_module.GPSReceiver(self.gps_log_dir)
                 self._gps_receiver.open_log()
-                if callable(getattr(self._gps_receiver, "start", None)):
+                if gps_external_ingress:
+                    if not callable(getattr(self._gps_receiver, "parse_message", None)):
+                        raise RuntimeError("configured GPS receiver does not support external ingress")
+                elif callable(getattr(self._gps_receiver, "start", None)):
                     await self._gps_receiver.start(
                         on_packet=lambda packet: self.state.update_gps(packet),
                         on_connection=lambda connected: self.state.set_connection("gps", connected),
@@ -120,6 +129,17 @@ class TelemetryService:
                 if configured is not None:
                     self.state.set_receiver_status(name, "error", message)
             raise
+
+    def handle_gps_payload(self, message: str | bytes) -> None:
+        """Validate, persist, and publish one GPS message from the FastAPI WebSocket."""
+        receiver = self._gps_receiver
+        if not self._gps_external_ingress or receiver is None:
+            raise RuntimeError("external GPS WebSocket ingress is not enabled")
+        packet = receiver.parse_message(message)
+        if packet is None:
+            return
+        self.state.update_gps(packet)
+        receiver.record_packet(packet)
 
     async def _handle_gps_client(self, websocket) -> None:
         if not self.state.can_accept_connection("gps"):

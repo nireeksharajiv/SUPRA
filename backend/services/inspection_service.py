@@ -48,9 +48,20 @@ class InspectionError(Exception):
 
 
 class InspectionService:
-    def __init__(self, *, repo_root: Path, pipeline: Any, imu_service: Any, gps_state: Any) -> None:
+    def __init__(
+        self,
+        *,
+        repo_root: Path,
+        runtime_data_dir: Optional[Path] = None,
+        pipeline: Any,
+        imu_service: Any,
+        gps_state: Any,
+    ) -> None:
         self._repo_root = Path(repo_root)
-        self._root = self._repo_root / "data" / "logs" / "inspections"
+        self._runtime_data_dir = (
+            Path(runtime_data_dir) if runtime_data_dir is not None else self._repo_root / "data"
+        )
+        self._root = self._runtime_data_dir / "logs" / "inspections"
         self._records_dir = self._root / "records"
         self._pipeline = pipeline
         self._imu_service = imu_service
@@ -106,7 +117,7 @@ class InspectionService:
             "inspection_timestamp_ist": stamp,
             "source_type": "Live camera",
             "image_filename": image.name,
-            "image_path": image.relative_to(self._repo_root).as_posix(),
+            "image_path": _stored_image_path(image, self._repo_root, self._runtime_data_dir),
             "image_sha256": hashlib.sha256(capture["jpeg"]).hexdigest(),
             "image_capture_time": stamp,
             "panel_id": request.panel_id or None,
@@ -274,7 +285,9 @@ class InspectionService:
         )
         if record is None or not record.image_path:
             raise InspectionError(404, "No such inspection image.")
-        path = report.resolve_image(self._repo_root, record)
+        path = report.resolve_image(
+            self._repo_root, record, runtime_data_dir=self._runtime_data_dir
+        )
         if path is None:
             raise InspectionError(404, "The image is missing or no longer matches its record.")
         return path
@@ -312,6 +325,7 @@ class InspectionService:
             pdf_error = report.write_report(
                 folder,
                 repo_root=self._repo_root,
+                runtime_data_dir=self._runtime_data_dir,
                 records=[record for record, _ in chosen],
                 times=[saved_at for _, saved_at in chosen],
                 generated_at=now,
@@ -322,3 +336,10 @@ class InspectionService:
             return summary
         finally:
             self._report_lock.release()
+
+
+def _stored_image_path(image: Path, repo_root: Path, runtime_data_dir: Path) -> str:
+    try:
+        return image.relative_to(repo_root).as_posix()
+    except ValueError:
+        return image.relative_to(runtime_data_dir).as_posix()

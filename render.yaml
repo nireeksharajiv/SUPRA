@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: supra-api
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/health
+    envVars:
+      - key: SUPRA_RUNTIME_DIR
+        value: /var/data
+      - key: SUPRA_GPS_INGRESS
+        value: websocket
+      - key: SUPRA_DATA_ROOT
+        value: /var/data/ml
+      - key: SUPRA_CORS_ORIGINS
+        sync: false
+      - key: SUPRA_STREAM_URL
+        sync: false
+      - key: SUPRA_STREAM_USERNAME
+        sync: false
+      - key: SUPRA_STREAM_PASSWORD
+        sync: false

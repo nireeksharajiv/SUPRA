@@ -13,7 +13,7 @@ import type {
   PipelineStatusResponse,
   StreamConfigResponse,
 } from '../types/api'
-import { buildApiUrl, requestJson, type ApiCallOptions } from './client'
+import { buildApiUrl, buildWebSocketUrl, requestJson, type ApiCallOptions } from './client'
 
 export const PIPELINE_START_TIMEOUT_MS = 20_000
 export const PIPELINE_STOP_TIMEOUT_MS = 15_000
@@ -94,11 +94,13 @@ export function createInspectionReport(): Promise<InspectionReportSummary> {
 }
 
 export function getInspectionImageUrl(inspectionId: string): string {
-  return `/api/inspections/${encodeURIComponent(inspectionId)}/image`
+  return buildApiUrl(`/api/inspections/${encodeURIComponent(inspectionId)}/image`)
 }
 
 export function getInspectionReportFileUrl(reportId: string, fileName: string): string {
-  return `/api/inspections/reports/${encodeURIComponent(reportId)}/${encodeURIComponent(fileName)}`
+  return buildApiUrl(
+    `/api/inspections/reports/${encodeURIComponent(reportId)}/${encodeURIComponent(fileName)}`,
+  )
 }
 
 export interface VideoStreamUrlOptions {
@@ -120,6 +122,10 @@ export function getVideoMjpegUrl(options: VideoStreamUrlOptions = {}): string {
   })
 }
 
-export function getTelemetryWebSocketPath(): string {
-  return '/ws/telemetry'
+export function getTelemetryWebSocketUrl(): string {
+  return buildWebSocketUrl('/ws/telemetry')
+}
+
+export function getGpsWebSocketUrl(): string {
+  return buildWebSocketUrl('/ws/gps')
 }

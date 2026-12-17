@@ -35,6 +35,22 @@ class GPSReceiver:
         self._writer.writeheader()
         self._log.flush()
 
+    @staticmethod
+    def parse_message(message: str | bytes) -> dict[str, Any] | None:
+        try:
+            packet = json.loads(message)
+            if not isinstance(packet, dict):
+                raise ValueError("GPS WebSocket message must be a JSON object")
+            return packet
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
+            LOG.warning("Discarding malformed GPS WebSocket message: %s", exc)
+            return None
+
+    def record_packet(self, packet: dict[str, Any]) -> None:
+        if self._writer is not None:
+            self._writer.writerow(packet)
+            self._log.flush()
+
     async def handle(
         self,
         websocket,
@@ -44,17 +60,11 @@ class GPSReceiver:
         on_connection(True)
         try:
             async for message in websocket:
-                try:
-                    packet = json.loads(message)
-                    if not isinstance(packet, dict):
-                        raise ValueError("GPS WebSocket message must be a JSON object")
-                except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
-                    LOG.warning("Discarding malformed GPS WebSocket message: %s", exc)
+                packet = self.parse_message(message)
+                if packet is None:
                     continue
                 on_packet(packet)
-                if self._writer is not None:
-                    self._writer.writerow(packet)
-                    self._log.flush()
+                self.record_packet(packet)
         finally:
             on_connection(False)
 
