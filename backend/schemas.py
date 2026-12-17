@@ -393,3 +393,101 @@ class ImuHistoryResponse(BaseModel):
     returned_count: int = 0
     items: List[ImuPacketSnapshot] = Field(default_factory=list)
     note: str = "Raw IMU sensor telemetry only; does not provide global UAV positioning."
+
+
+class InspectionCreateRequest(BaseModel):
+    """What the operator adds when saving the current camera view as an inspection."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    panel_id: str = Field(default="", max_length=64)
+    human_label: Optional[Literal["Clean", "Dusty"]] = None
+    possible_damage: bool = False
+    notes: str = Field(default="", max_length=500)
+
+
+class InspectionRecord(BaseModel):
+    """One inspection. Null means the value is unavailable, never zero."""
+
+    model_config = ConfigDict(extra="ignore", protected_namespaces=())
+
+    inspection_id: str
+    inspection_timestamp_ist: str
+    source_type: str = ""
+    image_filename: Optional[str] = None
+    image_path: Optional[str] = None
+    image_sha256: Optional[str] = None
+    image_capture_time: Optional[str] = None
+    panel_id: Optional[str] = None
+    predicted_class: Optional[str] = None
+    model_class_label: Optional[str] = None
+    confidence_pct: Optional[float] = None
+    dusty_score_pct: Optional[float] = None
+    clean_score_pct: Optional[float] = None
+    decision_threshold_pct: Optional[float] = None
+    model_name: Optional[str] = None
+    model_checkpoint: Optional[str] = None
+    model_checkpoint_sha256: Optional[str] = None
+    human_verified_label: Optional[str] = None
+    human_label_source: Optional[str] = None
+    prediction_matches_label: Optional[str] = None
+    camera_status: Optional[str] = None
+    frame_number: Optional[int] = None
+    aruco_marker_id: Optional[int] = None
+    position_x_m: Optional[float] = None
+    position_y_m: Optional[float] = None
+    position_z_m: Optional[float] = None
+    pose_validity: Optional[str] = None
+    inspection_status: str = "Completed"
+    possible_physical_defect_visual_review: Optional[str] = None
+    observations: Optional[str] = None
+    observation_source: Optional[str] = None
+    imu_status: Optional[str] = None
+    gps_status: Optional[str] = None
+    report_id: Optional[str] = None
+
+
+class InspectionReportFile(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    name: str
+    size_bytes: int
+
+
+class InspectionReportSummary(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    report_id: str
+    inspection_count: int
+    files: List[InspectionReportFile] = Field(default_factory=list)
+    pdf_error: Optional[str] = None
+
+
+class InspectionStatistics(BaseModel):
+    """Counts over the listed inspections. Metrics need human labels, otherwise they are null."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    total: int = 0
+    completed: int = 0
+    not_completed: int = 0
+    identified_panels: int = 0
+    clean: int = 0
+    dusty: int = 0
+    damaged: Optional[int] = None
+    uncertain: int = 0
+    no_prediction: int = 0
+    possible_damage_reported: int = 0
+    average_confidence_pct: Optional[float] = None
+    labelled: int = 0
+    labelled_correct: int = 0
+
+
+class InspectionHistoryResponse(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    inspections: List[InspectionRecord] = Field(default_factory=list)
+    statistics: InspectionStatistics = Field(default_factory=InspectionStatistics)
+    reports: List[InspectionReportSummary] = Field(default_factory=list)
+    not_yet_reported: int = 0
+    report_in_progress: bool = False

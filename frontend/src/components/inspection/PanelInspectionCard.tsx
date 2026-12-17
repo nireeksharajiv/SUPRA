@@ -4,12 +4,14 @@ import type { MlPredictionSnapshot, MlStatusSnapshot } from '../../types/api'
 import { Card } from '../common/DashboardPanel'
 import { formatMetric } from '../common/statusHelpers'
 import { StatusPill, type StatusTone } from '../common/StatusBadge'
+import { SaveInspectionForm } from './SaveInspectionForm'
 
 export interface PanelInspectionCardProps {
   ml: MlStatusSnapshot | null
   pipelineRunning: boolean
   cameraConnected: boolean
   pipelineError: string | null
+  onInspectionSaved: () => void
 }
 
 interface ClassDisplay {
@@ -121,6 +123,7 @@ export function PanelInspectionCard({
   pipelineRunning,
   cameraConnected,
   pipelineError,
+  onInspectionSaved,
 }: PanelInspectionCardProps) {
   const mode = ml?.mode ?? 'none'
   const prediction = ml?.latest_result?.prediction ?? null
@@ -226,6 +229,10 @@ export function PanelInspectionCard({
         </p>
       ) : null}
       {ml?.last_error ? <p className="note note-error">{ml.last_error}</p> : null}
+      <SaveInspectionForm
+        canSave={pipelineRunning && cameraConnected && !pipelineError}
+        onSaved={onInspectionSaved}
+      />
     </Card>
   )
 }

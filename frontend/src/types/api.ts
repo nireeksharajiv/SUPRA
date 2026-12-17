@@ -347,3 +347,69 @@ export interface FastApiValidationErrorItem {
 export interface ApiErrorPayload {
   detail?: string | FastApiValidationErrorItem[]
 }
+
+export interface InspectionCreateRequest {
+  panel_id?: string
+  human_label?: 'Clean' | 'Dusty' | null
+  possible_damage?: boolean
+  notes?: string
+}
+
+/** Null means the value is unavailable, never zero. */
+export interface InspectionRecord {
+  inspection_id: string
+  inspection_timestamp_ist: string
+  source_type: string
+  image_filename: string | null
+  image_sha256: string | null
+  panel_id: string | null
+  predicted_class: string | null
+  model_class_label: string | null
+  confidence_pct: number | null
+  dusty_score_pct: number | null
+  model_name: string | null
+  human_verified_label: string | null
+  prediction_matches_label: string | null
+  frame_number: number | null
+  aruco_marker_id: number | null
+  position_x_m: number | null
+  position_y_m: number | null
+  position_z_m: number | null
+  pose_validity: string | null
+  inspection_status: string
+  possible_physical_defect_visual_review: string | null
+  observations: string | null
+  observation_source: string | null
+  report_id: string | null
+}
+
+export interface InspectionStatistics {
+  total: number
+  completed: number
+  not_completed: number
+  identified_panels: number
+  clean: number
+  dusty: number
+  damaged: number | null
+  uncertain: number
+  no_prediction: number
+  possible_damage_reported: number
+  average_confidence_pct: number | null
+  labelled: number
+  labelled_correct: number
+}
+
+export interface InspectionReportSummary {
+  report_id: string
+  inspection_count: number
+  files: Array<{ name: string; size_bytes: number }>
+  pdf_error: string | null
+}
+
+export interface InspectionHistoryResponse {
+  inspections: InspectionRecord[]
+  statistics: InspectionStatistics
+  reports: InspectionReportSummary[]
+  not_yet_reported: number
+  report_in_progress: boolean
+}

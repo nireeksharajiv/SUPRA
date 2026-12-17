@@ -905,6 +905,63 @@ class VisionPipelineService:
             raise PipelineError(503, "No usable video frame available yet.")
         return jpeg, seq
 
+    def capture_inspection(self) -> Dict[str, Any]:
+        """Return the current raw frame with the markers, pose and model result of that same frame.
+
+        The live worker's result may belong to an earlier frame, so its already loaded
+        classifier is run once more on exactly the frame that is returned."""
+        from src.video.stream_reader import decode_jpeg
+        from tools.aruco_live import is_fresh
+
+        with self._frame_cond:
+            if self._state != "running":
+                raise PipelineError(409, "Start a session before saving an inspection.")
+            jpeg = self._raw_jpeg
+            seq = self._latest_seq
+            fresh = self._readings_mono is not None and is_fresh(
+                self._readings_mono, time.perf_counter()
+            )
+            detections = list(self._current_detections)
+            poses = list(self._current_poses)
+            worker = self._ml_worker
+            ml_mode = self._ml_mode
+            ml_trained = self._ml_model_trained
+            ml_reason = self._ml_unavailable_reason
+        if jpeg is None or not fresh:
+            raise PipelineError(503, "No live camera picture. Check the camera, then try again.")
+
+        prediction: Optional[Dict[str, Any]] = None
+        ml_error: Optional[str] = None
+        model_path: Optional[str] = None
+        model_sha256: Optional[str] = None
+        classifier = getattr(worker, "classifier", None)
+        # An untrained demo model must never produce a stored inspection result.
+        if classifier is not None and ml_trained and ml_mode in ("binary", "3class"):
+            info = getattr(classifier, "checkpoint_info", None) or {}
+            path = info.get("path") or getattr(classifier, "model_path", None)
+            model_path = str(path) if path else None
+            model_sha256 = info.get("sha256")
+            try:
+                frame = decode_jpeg(jpeg)
+                if frame is None:
+                    raise ValueError(f"Could not decode frame {seq}")
+                prediction = classifier.classify_frame(frame)
+            except Exception as exc:
+                logger.exception("Inspection classification failed on frame %s", seq)
+                ml_error = f"{type(exc).__name__}: {exc}"
+        return {
+            "jpeg": jpeg,
+            "frame_seq": seq,
+            "detections": detections,
+            "poses": poses,
+            "ml_mode": ml_mode,
+            "prediction": prediction,
+            "ml_error": ml_error,
+            "ml_unavailable_reason": ml_reason,
+            "model_path": model_path,
+            "model_sha256": model_sha256,
+        }
+
     def wait_for_frame(
         self,
         last_rev: int,

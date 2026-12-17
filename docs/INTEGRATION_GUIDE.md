@@ -232,6 +232,28 @@ inbound TCP 8000 and 8766 through Windows Firewall on the trusted local
 network, and build Android with `-PsupraBackendMode=lan`
 `-PsupraBackendHost=<current-laptop-LAN-IP>`. Do not hardcode the LAN address
 in source.
+## Save inspections and create reports
+
+On the dashboard, **Save inspection** stores the current camera frame. The loaded
+model classifies exactly that frame, so the stored result always belongs to the
+stored image. Panel ID, your own check, notes and possible damage are optional.
+**Create report** in the Inspection history section writes one PDF and three CSV
+files for every inspection that is not in a report yet.
+
+| Route | Purpose |
+|---|---|
+| `GET /api/inspections` | Inspections, statistics and reports |
+| `POST /api/inspections` | Save the current view (needs a running session and a live camera) |
+| `GET /api/inspections/{id}/image` | Source image, only if its SHA-256 still matches |
+| `POST /api/inspections/reports` | Create a report |
+| `GET /api/inspections/reports/{id}/{file}` | Download one report file |
+
+Everything is kept in `data/logs/inspections`, which Git ignores. Finished reports
+are never changed. The sensor CSV holds the readings within 30 seconds of each
+inspection and can contain exact GPS coordinates. The PDF needs Microsoft Edge or
+Chrome; without one the CSV files are still created. The binary model cannot
+detect damage, so its damaged count is blank and not zero.
+
 ## Limitations and extension points
 
 - Android IMU reception has not been verified against physical phone traffic

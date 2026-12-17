@@ -1,4 +1,5 @@
 import { useCallback, useState } from 'react'
+import { fetchInspections } from './api/endpoints'
 import { latestIsoTimestamp } from './components/common/statusHelpers'
 import { PipelineControlsPanel } from './components/controls/PipelineControlsPanel'
 import {
@@ -8,6 +9,7 @@ import {
   type PipelineControlsState,
   type PipelineSyncState,
 } from './components/controls/pipelineConfigSync'
+import { InspectionHistorySection } from './components/inspection/InspectionHistorySection'
 import { MarkerGuidanceCard } from './components/inspection/MarkerGuidanceCard'
 import { PanelInspectionCard } from './components/inspection/PanelInspectionCard'
 import { DiagnosticsSection } from './components/layout/DiagnosticsSection'
@@ -15,10 +17,13 @@ import { TopCommandBar } from './components/layout/TopCommandBar'
 import { GpsTelemetryPanel } from './components/telemetry/GpsTelemetryPanel'
 import { ImuSummaryCard } from './components/telemetry/ImuSummaryCard'
 import { LiveVisionPanel } from './components/video/LiveVisionPanel'
-import type { UsePollingResult } from './hooks/usePolling'
+import { usePolling, type UsePollingResult } from './hooks/usePolling'
 import { useSupraDashboard } from './hooks/useSupraDashboard'
 import { useOperatorSettings } from './lib/operatorSettings'
 import type { PipelineStatusResponse } from './types/api'
+
+const INSPECTIONS_INTERVAL_MS = 10_000
+const inspectionsFetcher = (signal: AbortSignal) => fetchInspections({ signal })
 
 /**
  * Polling keeps its last data after a failed request. Readouts must not present
@@ -30,6 +35,10 @@ function currentData<T>(result: UsePollingResult<T>): T | null {
 
 function App() {
   const dashboard = useSupraDashboard()
+  const inspections = usePolling({
+    fetcher: inspectionsFetcher,
+    intervalMs: INSPECTIONS_INTERVAL_MS,
+  })
   const [operatorSettings, updateOperatorSettings] = useOperatorSettings()
   const [syncState, setSyncState] = useState<PipelineSyncState>(createInitialPipelineSyncState)
   const [lastPipelineSnapshot, setLastPipelineSnapshot] = useState<PipelineStatusResponse | null>(
@@ -125,6 +134,7 @@ function App() {
               pipelineRunning={Boolean(pipeline?.running)}
               cameraConnected={Boolean(pipeline?.stream.is_connected)}
               pipelineError={dashboard.pipeline.error}
+              onInspectionSaved={inspections.refresh}
             />
           </div>
         </div>
@@ -162,6 +172,12 @@ function App() {
             gpsLatestError={dashboard.gpsLatest.error}
           />
         </div>
+
+        <InspectionHistorySection
+          history={inspections.data}
+          error={inspections.error}
+          onChanged={inspections.refresh}
+        />
 
         <DiagnosticsSection
           pipeline={pipeline}

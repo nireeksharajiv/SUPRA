@@ -5,6 +5,10 @@ import type {
   ImuHistoryResponse,
   ImuLatestResponse,
   ImuStatusResponse,
+  InspectionCreateRequest,
+  InspectionHistoryResponse,
+  InspectionRecord,
+  InspectionReportSummary,
   PipelineStartRequest,
   PipelineStatusResponse,
   StreamConfigResponse,
@@ -13,6 +17,8 @@ import { buildApiUrl, requestJson, type ApiCallOptions } from './client'
 
 export const PIPELINE_START_TIMEOUT_MS = 20_000
 export const PIPELINE_STOP_TIMEOUT_MS = 15_000
+/** Printing the PDF takes the backend up to a minute. */
+export const REPORT_TIMEOUT_MS = 90_000
 
 export function fetchHealth(options?: ApiCallOptions): Promise<HealthResponse> {
   return requestJson<HealthResponse>('/api/health', options)
@@ -70,6 +76,29 @@ export function fetchImuHistory(
 
 export function fetchGpsLatest(options?: ApiCallOptions): Promise<GpsLatestResponse> {
   return requestJson<GpsLatestResponse>('/api/gps/latest', options)
+}
+
+export function fetchInspections(options?: ApiCallOptions): Promise<InspectionHistoryResponse> {
+  return requestJson<InspectionHistoryResponse>('/api/inspections', options)
+}
+
+export function saveInspection(payload: InspectionCreateRequest): Promise<InspectionRecord> {
+  return requestJson<InspectionRecord>('/api/inspections', { method: 'POST', body: payload })
+}
+
+export function createInspectionReport(): Promise<InspectionReportSummary> {
+  return requestJson<InspectionReportSummary>('/api/inspections/reports', {
+    method: 'POST',
+    timeoutMs: REPORT_TIMEOUT_MS,
+  })
+}
+
+export function getInspectionImageUrl(inspectionId: string): string {
+  return `/api/inspections/${encodeURIComponent(inspectionId)}/image`
+}
+
+export function getInspectionReportFileUrl(reportId: string, fileName: string): string {
+  return `/api/inspections/reports/${encodeURIComponent(reportId)}/${encodeURIComponent(fileName)}`
 }
 
 export interface VideoStreamUrlOptions {

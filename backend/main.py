@@ -15,8 +15,14 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from backend import APP_NAME, __version__
-from backend.routers import health_router, pipeline_router, telemetry_router, video_router
-from backend.services import ImuService, VisionPipelineService
+from backend.routers import (
+    health_router,
+    inspections_router,
+    pipeline_router,
+    telemetry_router,
+    video_router,
+)
+from backend.services import ImuService, InspectionService, VisionPipelineService
 from supra_core.telemetry import gps_websocket
 from supra_core.telemetry.service import TelemetryService
 from supra_core.telemetry.state import TelemetryState
@@ -112,6 +118,12 @@ def create_app(
     application.state.imu_service = imu_service
     application.state.gps_telemetry_service = gps_telemetry_service
     application.state.gps_state = gps_state
+    application.state.inspection_service = InspectionService(
+        repo_root=resolved_root,
+        pipeline=pipeline_service,
+        imu_service=imu_service,
+        gps_state=gps_state,
+    )
     application.state.lifespan_active = False
 
     @application.exception_handler(Exception)
@@ -128,6 +140,7 @@ def create_app(
     application.include_router(pipeline_router)
     application.include_router(telemetry_router)
     application.include_router(video_router)
+    application.include_router(inspections_router)
     return application
 
 
